@@ -98,7 +98,9 @@ def _page_vocabulary(path: Path) -> list[str]:
         match = re.match(r"^---\s*\n(.*?)\n---", raw, flags=re.DOTALL)
         if match:
             try:
-                parsed = yaml.safe_load(match.group(1)) or {}
+                parsed = yaml.load(
+                    match.group(1), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
+                ) or {}
                 if isinstance(parsed, dict):
                     metadata = parsed
             except yaml.YAMLError:
@@ -131,13 +133,18 @@ def _custom_pairs(glossary_path: Path) -> dict[str, list[str]]:
 
 
 @lru_cache(maxsize=8)
-def _language_pairs(pages_dir_text: str, glossary_path_text: str) -> dict[str, tuple[str, ...]]:
+def _language_pairs(
+    pages_dir_text: str, glossary_path_text: str,
+    pages_revision: str, glossary_revision: tuple[int, ...],
+) -> dict[str, tuple[str, ...]]:
     pages_dir = Path(pages_dir_text)
     forward: dict[str, list[str]] = {
         source: list(targets) for source, targets in _BUILTIN_PAIRS.items()
     }
 
-    for path in sorted(pages_dir.rglob("*.md")) if pages_dir.is_dir() else []:
+    from okf import iter_concepts
+
+    for path in iter_concepts(pages_dir) if pages_dir_text else []:
         vocabulary = _page_vocabulary(path)
         cjk_values = [value for value in vocabulary if _contains_cjk(value)]
         latin_values = [
@@ -152,8 +159,9 @@ def _language_pairs(pages_dir_text: str, glossary_path_text: str) -> dict[str, t
         for value in latin_values:
             forward.setdefault(value, []).append(preferred_cjk)
 
-    for source, targets in _custom_pairs(Path(glossary_path_text)).items():
-        forward.setdefault(source, []).extend(targets)
+    if glossary_path_text:
+        for source, targets in _custom_pairs(Path(glossary_path_text)).items():
+            forward.setdefault(source, []).extend(targets)
 
     # Built-in pairs are bidirectional too, but learned/custom mappings take
     # precedence through insertion order and phrase-length matching.
@@ -181,14 +189,26 @@ def _keyword_variant(query: str, matches: list[tuple[str, str]]) -> str:
 
 def cross_language_variants(
     query: str,
-    pages_dir: str | Path,
+    pages_dir: str | Path | None,
     glossary_path: str | Path | None = None,
     limit: int = 3,
 ) -> list[str]:
     """Return controlled cross-language keyword variants for one query."""
-    wiki_dir = Path(pages_dir).parent
-    glossary = Path(glossary_path) if glossary_path else wiki_dir / "query_lexicon.yaml"
-    pairs = _language_pairs(str(Path(pages_dir).resolve()), str(glossary.resolve()))
+    if pages_dir is None:
+        pairs = _language_pairs("", "", "", ())
+    else:
+        from search import _pages_signature
+
+        root, revision = _pages_signature(pages_dir)
+        glossary = (
+            Path(glossary_path) if glossary_path else Path(root).parent / "query_lexicon.yaml"
+        )
+        try:
+            stat = glossary.stat()
+            glossary_revision = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
+        except OSError:
+            glossary_revision = ()
+        pairs = _language_pairs(root, str(glossary.resolve()), revision, glossary_revision)
     matches: list[tuple[str, str]] = []
     for source in sorted(pairs, key=len, reverse=True):
         if not re.search(re.escape(source), query, flags=re.IGNORECASE):

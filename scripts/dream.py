@@ -6,7 +6,7 @@
   Phase 1 — Light Sleep:   update page metadata from today's queries (safe, automatic)
   Phase 2 — Audit:         aggregate N-day logs → Agent merges similar queries → Top-10 report
   Phase 3 — Purify:        simulate Top-10 searches → detect duplicates / low-density → proposals
-  Phase 4 — Enrich:        low-density + high-frequency pages → Agent deep-research → drafts
+  Phase 4 — Enrich:        local metadata maintenance + DeepResearch task for the host Agent
 
 Human-initiated ``wiki compile`` or ``wiki query`` cancels the worker immediately.
 """
@@ -45,6 +45,7 @@ TOP_N_PURIFY = 10  # queries to simulate-search
 TOP_N_ENRICH = 10  # max enrichment targets
 MIN_QUERY_COUNT = 2  # minimum before a query is considered recurring
 LOW_DENSITY_THRESHOLD = 1200  # chars (excluding whitespace)
+RESEARCH_SKILL = "deep-research-agent"
 
 LOW_VALUE_QUERIES = {
     "",
@@ -101,7 +102,9 @@ def _cancel_path() -> Path:
 # ── status / cancel machinery ─────────────────────────────────────────────────
 
 
-def _write_status(state: str, stage: str, message: str) -> None:
+def _write_status(
+    state: str, stage: str, message: str, *, research_task: dict[str, str] | None = None
+) -> None:
     directory = _dream_dir()
     directory.mkdir(parents=True, exist_ok=True)
     old = _read_json(_status_path(), {})
@@ -115,6 +118,7 @@ def _write_status(state: str, stage: str, message: str) -> None:
                 "started_at": old.get("started_at", now),
                 "updated_at": now,
                 "message": message,
+                **({"research_task": research_task} if research_task else {}),
             },
             indent=2,
             ensure_ascii=False,
@@ -781,8 +785,8 @@ def phase_enrich(
     6. Compute QualityReport → keep / warn / rollback
     7. Record experience if rollback or warning
 
-    Always modifies content directly — no report-only mode.
-    Returns dict with enriched_count, quality, outcome.
+    Local metadata maintenance runs in the worker. External research is handed
+    off to the host Agent as a separate DeepResearch task.
     """
     _write_status("running", "enrich", "Phase 4/4: Enrich — identifying research targets")
     _check_cancelled()
@@ -805,14 +809,15 @@ def phase_enrich(
                 }
             page_stats[path]["count"] += 1
 
-    # Filter: frequently queried AND low-density
+    # Filter frequently queried, low-density published concepts.
+    pages_root = (get_wiki_dir() / "pages").resolve()
     candidates: list[dict] = []
     path_density: dict[str, int] = {}
     for path, stats in page_stats.items():
         if stats["count"] < MIN_QUERY_COUNT:
             continue
-        p = Path(path)
-        if not p.is_file():
+        p = Path(path).resolve()
+        if not p.is_relative_to(pages_root) or not p.is_file():
             continue
         page = _read_page(p)
         if not page:
@@ -856,13 +861,20 @@ def phase_enrich(
 
 > **Phase 4/4**: {len(selected)} candidates ({TOP_N_ENRICH} max).
 
-## Agent Task: Deep Research
+## Agent Task: Research
 
-For each candidate below:
-1. Search the web for supplementary information about the topic.
-2. Compile findings with `wiki compile` — use `status: draft` and
-   `provenance: web-research` as OKF extension fields.
-3. Do NOT modify existing pages — write NEW draft pages instead.
+1. Check the host's available Skills and retrieval tools before starting.
+   - If DeepResearch (`${RESEARCH_SKILL}`) is installed, load it and follow its research workflow.
+   - If DeepResearch is unavailable, use the current Agent's built-in Web Search to
+     discover sources and Web Fetch to read the original pages. Prefer primary
+     sources and use only pages actually read as evidence.
+   - If the chosen route cannot retrieve and read sources, report the missing
+     capability and leave this task pending.
+2. For each candidate below, verify supplementary public evidence. Use public
+   search terms and keep internal Wiki paths and query logs local.
+3. Compile the sourced findings with `wiki compile`. Create separate OKF draft pages
+   with distinct Concept IDs and `status: draft`, `provenance: web-research` and nearby
+   citations to the sources inspected. Leave existing pages in place.
 
 {chr(10).join(task_blocks)}
 
@@ -870,7 +882,7 @@ For each candidate below:
 
 - **Max 10 enrichment targets per dream run** — prioritise by query frequency.
 - Mark all web-sourced content with `confidence: 0.5` and `status: draft`.
-- If deep-research skill is available, prefer it over raw web search.
+- Leave unsupported claims out of drafts. Treat search snippets as leads.
 """,
         encoding="utf-8",
     )
@@ -980,6 +992,11 @@ For each candidate below:
             "quality": quality_report.to_dict() if quality_report else None,
             "outcome": outcome,
             "experience_recorded": exp_recorded,
+            "research_task": {
+                "skill": RESEARCH_SKILL,
+                "state": "pending_agent",
+                "path": str(output),
+            },
         }
 
     # No enrichment candidates found
@@ -1060,13 +1077,17 @@ def run_worker() -> str:
             return rp if isinstance(rp, Path) else Path(str(rp))
         return Path(".")
 
+    research_task = enrich.get("research_task")
     _write_status(
         "complete",
         "done",
-        f"Dream complete: {len(light)} query themes; "
+        f"Dream maintenance complete: {len(light)} query themes; "
         f"audit={audit.name}; purify={_phase_path(purify).name}; "
         f"enrich={_phase_path(enrich).name}",
+        research_task=research_task,
     )
+    if research_task:
+        return f"Dream maintenance complete. Research task pending: {research_task['path']}"
     return "Dream complete"
 
 

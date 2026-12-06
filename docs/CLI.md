@@ -9,19 +9,21 @@ temporal queries, visual retrieval, maintenance, OKF, and ledgers, see
 | Command | Description |
 |---------|-------------|
 | `wiki init` | Initialize .wiki/ structure |
+| `wiki init --agent-name <host> [--agent-profile <label>]` | Register the current host in the Wiki's media capability configuration |
 | `wiki config` | Show current configuration |
 | `wiki config --init` | Create default wiki_config.yaml |
 | `wiki config --check` | Validate configuration |
 | `wiki status` | Wiki statistics |
 | `wiki export <zip> [--module <dir>] [--page <id>] [--force]` | Package the compiled wiki or selected pages and attachments |
 | `wiki import <zip> [--force]` | Merge a shared ZIP into the current wiki |
-| `wiki compile <file-or-dir>` | Compile sources → wiki pages (Agent mode by default) |
+| `wiki compile <file-or-dir> --mode auto` | Publish structured statutes locally and hand other sources to the Agent (default) |
+| `wiki compile <file-or-dir> --mode agent` | Request Agent-authored knowledge pages |
 | `wiki compile <file-or-dir> --mode llm` | Compile via configured LLM provider |
 | `wiki compile <dir> --depth 1` | Limit directory recursion depth |
 | `wiki compile --text "content" --name "title"` | Compile inline text |
 | `wiki compile <dir> --mode llm -j 4` | Parallel LLM compilation (4 workers) |
 | `wiki query <question>` | Search + synthesize answer |
-| `wiki query <q> --no-synthesis` | Fast search, skip LLM (0.5s) |
+| `wiki query <q> --no-synthesis` | Local search results without answer synthesis |
 | `wiki query <q> --file-back` | File the answer only if evidence checks pass |
 | `wiki query <q> --debug-search` | Per-hop coverage, missing subgoals, sections, scores, and stop reason |
 | `wiki query <q> --max-hops 3` | Evidence-driven subgoal decomposition and linked retrieval |
@@ -47,10 +49,16 @@ before compiling. Use `wiki config --check` to validate local configuration.
 
 ## Answer evidence verification
 
+Run the query in the target Wiki project. Use the installed `wiki` command or
+pass the absolute path to the skill's `scripts/query.py` to Python. The skill
+passes `--require-wiki` so the script reports a missing Wiki directory in the
+query call. An existing Wiki with no matches returns an empty search result.
+
 In Agent mode, query prints a local verification command for the current
-assistant. Submit the final draft through standard input before delivering the
-answer. The task uses the evidence retrieved by the original query. Keep any
-draft file outside the Wiki.
+assistant. Submit the final draft through standard input from the same project.
+On POSIX shells, the printed command includes a here-document for submitting
+and verifying the draft in one call. File redirection also works from `cmd.exe`
+and POSIX shells. Keep any draft file outside the Wiki.
 
 ```bash
 python scripts/query.py --verify-agent-answer TASK.json < draft.md
@@ -126,7 +134,17 @@ versions are unchanged.
 | Command | Description |
 |---------|-------------|
 | `wiki dream` | Run 4-phase auto-maintenance (background) |
-| `wiki dream --foreground` | Run inline with live output |
+| `wiki dream --foreground` | Run inline and print any pending Research task |
+
+When Phase 4 selects research targets, the current Agent uses DeepResearch
+(`deep-research-agent`) if installed. Without it, the Agent finds sources with
+built-in Web Search and reads the original pages with Web Fetch. Either route
+uses the host's existing connection and tools.
+
+The worker records the task path and preferred Skill under `research_task`
+in `.wiki/dream/status.json`. Resume a pending task from its Markdown report.
+The Agent uses inspected sources to create separate draft pages. If retrieval
+or page reading is unavailable on the selected route, the task stays pending.
 
 ## Doctor (Issue Diagnosis & Repair)
 

@@ -74,7 +74,7 @@ def run_script(script_name: str, args: list[str]) -> tuple[int, str]:
 
 def cmd_compile(
     source: str,
-    source_type: str = "doc",
+    source_type: str | None = None,
     force: bool = False,
     depth: int | None = None,
     dry_run: bool = False,
@@ -97,7 +97,8 @@ def cmd_compile(
             args.extend(["--name", source_name])
     else:
         args.append(source)
-    args.extend(["--type", source_type])
+    if source_type is not None:
+        args.extend(["--type", source_type])
     if mode:
         args.extend(["--mode", mode])
     if force:
@@ -151,6 +152,8 @@ def cmd_query(
         answer = result.get("answer", "")
         return {**result, "success": True, "answer": answer}
     except Exception as exc:
+        if not isinstance(exc, ImportError):
+            return {"success": False, "error": str(exc)}
         if conversation_input is not None:
             return {"success": False, "error": str(exc)}
         # Fallback to subprocess on import failure
@@ -414,7 +417,11 @@ Environment:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser("init", help="Initialize wiki structure")
+    init_parser = subparsers.add_parser("init", help="Initialize wiki structure")
+    init_parser.add_argument("--agent-name", help="Host Agent name, such as WorkBuddy or Codex")
+    init_parser.add_argument("--agent-profile", help="Stable model and tool configuration label")
+    init_parser.add_argument("--agent-audio", choices=["supported", "unsupported"])
+    init_parser.add_argument("--agent-image", choices=["supported", "unsupported"])
 
     config_parser = subparsers.add_parser("config", help="Show or create configuration")
     config_parser.add_argument("--init", action="store_true", help="Create default config file")
@@ -444,15 +451,15 @@ Environment:
     compile_parser.add_argument(
         "--type",
         dest="source_type",
-        default="doc",
+        default=None,
         choices=["auto", "doc", "article", "code", "conversation"],
-        help='Source type; "auto" infers from file extension (Agent mode recommended)',
+        help="Source type; auto detects code files and code projects",
     )
     compile_parser.add_argument(
         "--mode",
-        choices=["agent", "llm"],
+        choices=["auto", "agent", "llm"],
         default=None,
-        help="Compile mode; defaults to configured mode or agent",
+        help="Compile mode; defaults to configured mode or auto",
     )
     compile_parser.add_argument("--force", action="store_true", help="Force re-compile")
     compile_parser.add_argument(
@@ -754,9 +761,28 @@ Environment:
     args = parser.parse_args()
 
     if args.command == "init":
+        from agent_capabilities import CONFIG_NAME, remember_capabilities, resolve_agent
+
+        try:
+            agent = resolve_agent(args.agent_name, args.agent_profile)
+        except ValueError as exc:
+            init_parser.error(str(exc))
+        if agent is None and (args.agent_audio or args.agent_image):
+            init_parser.error("Declare the host with --agent-name before saving its capabilities")
         result = cmd_init()
         print(f"Wiki initialized: {result['created']} directories created")
         print(f"Wiki directory: {result['wiki_dir']}")
+        if agent is not None:
+            wiki = Path(result["wiki_dir"])
+            try:
+                remember_capabilities(
+                    wiki, agent,
+                    audio=None if args.agent_audio is None else args.agent_audio == "supported",
+                    image=None if args.agent_image is None else args.agent_image == "supported",
+                )
+            except (OSError, ValueError) as exc:
+                init_parser.exit(2, f"Agent capabilities: {exc}\n")
+            print(f"Agent capabilities: {wiki / CONFIG_NAME}")
 
     elif args.command == "config":
         result = cmd_config(init=args.init, check=getattr(args, "check", False))

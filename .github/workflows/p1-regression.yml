@@ -29,3 +29,12 @@ jobs:
         run: >-
           python -m pytest -v --tb=short
           tests/test_p1_mixed_wiki.py tests/test_answer_verification.py
+      - name: Verify source publication and graph relationships
+        run: >-
+          python -m pytest -v --tb=short
+          tests/test_code_compile.py tests/test_graph.py tests/test_confidence.py
+          tests/test_source_publication.py
+      - name: Verify query limits and project selection
+        run: >-
+          python -m pytest -v --tb=short
+          tests/test_query.py tests/test_query_presentation.py tests/test_config.py tests/test_search.py

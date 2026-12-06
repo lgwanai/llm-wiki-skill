@@ -9,15 +9,30 @@ import os
 import re
 import sys
 from collections import deque
-from datetime import datetime, timezone
 from pathlib import Path
 
 try:
+    from .code_wiki.relationships import (
+        merge_source_edges,
+        page_link_targets,
+        published_code_edges,
+        require_source_edges,
+    )
     from .confidence import normalize_confidence
     from .config import get_wiki_dir
+    from .okf import iter_concepts, read_markdown
+    from .source_versions import json_bytes, publish_changes, read_json
 except ImportError:
+    from code_wiki.relationships import (
+        merge_source_edges,
+        page_link_targets,
+        published_code_edges,
+        require_source_edges,
+    )
     from confidence import normalize_confidence
     from config import get_wiki_dir
+    from okf import iter_concepts, read_markdown
+    from source_versions import json_bytes, publish_changes, read_json
 
 WIKI_DIR = get_wiki_dir()
 GRAPH_DIR = WIKI_DIR / "graph"
@@ -36,36 +51,6 @@ def _paths() -> tuple[Path, Path, Path]:
     return wiki_dir, graph_dir / "entities.json", graph_dir / "edges.json"
 
 
-def _graph_files_for_pages(pages_dir: str) -> tuple[str, str]:
-    """Resolve graph files from a pages directory."""
-    graph_dir = Path(pages_dir).parent / "graph"
-    return str(graph_dir / "entities.json"), str(graph_dir / "edges.json")
-
-
-def _parse_yaml_frontmatter(content: str) -> dict:
-    """Extract YAML frontmatter between --- delimiters. Simple parser — no pyyaml needed."""
-    match = re.match(r"^---\s*\n(.*?)\n---", content, re.DOTALL)
-    if not match:
-        return {}
-    result = {}
-    for line in match.group(1).split("\n"):
-        line = line.strip()
-        if not line or ":" not in line:
-            continue
-        key, _, value = line.partition(":")
-        key, value = key.strip(), value.strip()
-        if value.startswith("[") and value.endswith("]"):
-            value = [v.strip().strip("\"'") for v in value[1:-1].split(",") if v.strip()]
-        elif value.lower() in ("true", "false"):
-            value = value.lower() == "true"
-        elif value.replace(".", "", 1).isdigit():
-            value = float(value) if "." in value else int(value)
-        else:
-            value = value.strip("\"'")
-        result[key] = value
-    return result
-
-
 def _load_json(path: str) -> dict | list:
     """Load JSON file, return empty dict/list on missing file."""
     if not os.path.exists(path):
@@ -78,101 +63,124 @@ def _load_json(path: str) -> dict | list:
         return {}
 
 
-def _save_json(path: str, data) -> None:
-    """Save JSON to file, creating parent dirs if needed."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False, default=str)
+def rebuild_graph(pages_dir: str | Path) -> tuple[dict, list[dict]]:
+    """Refresh page-derived relations and retain structured relations from other workflows."""
+    pages = Path(pages_dir).resolve()
+    if not pages.is_dir():
+        return {}, []
+    if __package__:
+        from .compile_v2 import extract_edge_type
+    else:
+        from compile_v2 import extract_edge_type
 
+    wiki = pages.parent
+    entities = {}
+    edges = []
 
-def _slugify(name: str) -> str:
-    """Create a URL-safe slug from a name."""
-    return re.sub(r"[^a-z0-9-]", "", name.lower().replace(" ", "-").replace("_", "-"))
+    def prepare() -> dict[str, bytes]:
+        nonlocal edges
+        prior_entities = read_json(wiki / "graph" / "entities.json")
+        stored = read_json(wiki / "graph" / "edges.json")
+        prior_edges = stored if isinstance(stored, list) else stored.get("edges", [])
+        records = {}
+        aliases: dict[str, set[str]] = {}
+        ids = {}
+        for path in iter_concepts(pages):
+            if path.is_symlink() or not path.resolve().is_relative_to(pages):
+                continue
+            relative = path.relative_to(pages)
+            if relative.parts[0] == "assets":
+                continue
+            fm, body, error = read_markdown(path)
+            if error:
+                continue
+            concept = relative.with_suffix("").as_posix()
+            legacy = prior_entities.get(path.stem, {})
+            page_path = path.relative_to(wiki).as_posix()
+            legacy_id = path.stem if legacy.get("page") == page_path else concept
+            identifier = fm.get("id") or legacy_id
+            ids[concept] = identifier
+            aliases.setdefault(path.stem, set()).add(identifier)
+            records[concept] = (identifier, body)
+            entity = prior_entities.get(identifier, {})
+            entities[identifier] = {
+                **entity,
+                "id": identifier,
+                "type": fm.get("type", "unknown"),
+                "name": fm.get("title") or fm.get("name") or identifier,
+                "path": str(path),
+                "page": page_path,
+                "confidence": normalize_confidence(fm.get("confidence", entity.get("confidence"))),
+                "sources": entity.get("sources", []),
+            }
+            if relative.parts[0] == "entities":
+                entities[identifier]["attributes"] = {
+                    key: value for key, value in fm.items() if key not in {"id", "type", "name"}
+                }
+
+        links = []
+        for concept, (identifier, body) in records.items():
+            for target, context in page_link_targets(concept, body):
+                links.append(
+                    {
+                        "source": identifier,
+                        "target": ids.get(target, target),
+                        "type": extract_edge_type(context),
+                        "origin": "page-link",
+                    }
+                )
+            section = re.search(r"^##\s+Relationships[^\S\n]*\n(.*?)(?=^##|\Z)", body, re.M | re.S)
+            if section:
+                for line in section[1].splitlines():
+                    match = re.match(
+                        r"^\s*-\s+\*?(\w+)\*?\s+\[\[([^\]]+)\]\](?:\s*—\s*(.*))?", line
+                    )
+                    if match:
+                        kind, target, description = match.groups()
+                        candidates = aliases.get(target, set())
+                        if len(candidates) == 1:
+                            target = next(iter(candidates))
+                        links.append(
+                            {
+                                "source": identifier,
+                                "target": ids.get(target, target),
+                                "type": kind,
+                                "origin": "page-link",
+                                "description": description or "",
+                                "confidence": entities[identifier]["confidence"],
+                                "sources": [identifier],
+                            }
+                        )
+
+        saved = [
+            edge
+            for source in sorted((wiki / "source" / "evidence" / ".active").glob("*.json"))
+            for edge in published_code_edges(wiki, read_json(source))
+        ]
+        for edge in saved:
+            missing = {edge["source"], edge["target"]} - entities.keys()
+            if missing:
+                raise ValueError(f"Published code relationship is missing its page: {min(missing)}")
+        durable = [edge for edge in prior_edges if edge.get("origin") != "page-link"]
+        edges = merge_source_edges(durable, saved + links)
+        require_source_edges(saved + links, edges)
+        return {
+            "graph/entities.json": json_bytes(entities),
+            "graph/edges.json": json_bytes({"edges": edges}),
+        }
+
+    publish_changes(wiki, prepare)
+    return entities, edges
 
 
 def build_entity_registry(pages_dir: str) -> dict:
-    """Scan wiki pages, extract YAML frontmatter, build entities.json."""
-    entities_dir = os.path.join(pages_dir, "entities")
-    registry = {}
-
-    if not os.path.isdir(entities_dir):
-        return registry
-
-    for filename in os.listdir(entities_dir):
-        if not filename.endswith(".md"):
-            continue
-        filepath = os.path.join(entities_dir, filename)
-        try:
-            with open(filepath, encoding="utf-8") as f:
-                content = f.read()
-        except OSError:
-            continue
-
-        fm = _parse_yaml_frontmatter(content)
-        entity_id = fm.get("id") or filename.replace(".md", "")
-        registry[entity_id] = {
-            "id": entity_id,
-            "type": fm.get("type", "unknown"),
-            "name": fm.get("name", entity_id),
-            "attributes": {k: v for k, v in fm.items() if k not in ("id", "type", "name")},
-            "confidence": normalize_confidence(fm.get("confidence")),
-            "page": f"pages/entities/{filename}",
-        }
-
-    entities_file, _ = _graph_files_for_pages(pages_dir)
-    _save_json(entities_file, registry)
-    return registry
+    """Refresh the registry from the current OKF pages."""
+    return rebuild_graph(pages_dir)[0]
 
 
 def build_edges(pages_dir: str) -> list[dict]:
-    """Scan wiki pages for relationship declarations, build edges.json."""
-    edges = []
-    edge_id_counter = 1
-
-    for subdir in ("entities", "decisions", "sessions"):
-        scan_dir = os.path.join(pages_dir, subdir)
-        if not os.path.isdir(scan_dir):
-            continue
-
-        for filename in os.listdir(scan_dir):
-            if not filename.endswith(".md"):
-                continue
-            filepath = os.path.join(scan_dir, filename)
-            try:
-                with open(filepath, encoding="utf-8") as f:
-                    content = f.read()
-            except OSError:
-                continue
-
-            fm = _parse_yaml_frontmatter(content)
-            source_id = fm.get("id") or filename.replace(".md", "")
-
-            # Match relationship lines like: "- *uses* [[target-entity]] — description"
-            rel_section = re.search(r"##\s+Relationships\s*\n(.*?)(?=\n##|\Z)", content, re.DOTALL)
-            if rel_section:
-                for line in rel_section.group(1).split("\n"):
-                    match = re.match(
-                        r"-\s*\*?(\w+)\*?\s+\[\[([^\]]+)\]\]\s*(?:—\s*(.*))?", line.strip()
-                    )
-                    if match:
-                        rel_type, target_id, description = match.groups()
-                        edges.append(
-                            {
-                                "id": f"edge-{edge_id_counter:04d}",
-                                "source": source_id,
-                                "target": target_id,
-                                "type": rel_type,
-                                "confidence": normalize_confidence(fm.get("confidence")),
-                                "sources": [source_id],
-                                "description": (description or "").strip(),
-                                "created_at": datetime.now(timezone.utc).isoformat(),
-                            }
-                        )
-                        edge_id_counter += 1
-
-    _, edges_file = _graph_files_for_pages(pages_dir)
-    _save_json(edges_file, {"edges": edges})
-    return edges
+    """Refresh the relationship index from the current OKF pages and evidence."""
+    return rebuild_graph(pages_dir)[1]
 
 
 def traverse(entity_id: str, depth: int = 2, edge_types: list[str] | None = None) -> dict:
@@ -261,7 +269,7 @@ def impact_analysis(entity_id: str) -> dict:
                 visited.add(edge["source"])
                 new_path = path + [edge]
                 affected.append(entities_data.get(edge["source"], {"id": edge["source"]}))
-                paths.append([e["id"] for e in new_path])
+                paths.append([e.get("id") or f"{e['source']} → {e['target']}" for e in new_path])
                 queue.append((edge["source"], new_path))
 
     return {"affected_entities": affected, "paths": paths}
@@ -306,6 +314,8 @@ def _main() -> None:
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("build", help="Rebuild graph from wiki pages")
+    relink = sub.add_parser("relink", help="Recover project links from published evidence")
+    relink.add_argument("source", type=Path, help="Original project source directory")
 
     q = sub.add_parser("query", help="Show entity and its neighborhood")
     q.add_argument("entity", help="Entity ID")
@@ -328,10 +338,32 @@ def _main() -> None:
     args = parser.parse_args()
 
     if args.command == "build":
-        pages_dir = WIKI_DIR / "pages"
-        entities = build_entity_registry(pages_dir)
-        edges = build_edges(pages_dir)
+        wiki, _, _ = _paths()
+        entities, edges = rebuild_graph(wiki / "pages")
         print(json.dumps({"entities": len(entities), "edges": len(edges)}, indent=2))
+
+    elif args.command == "relink":
+        if __package__:
+            from .compile_v2 import iter_source_files
+        else:
+            from compile_v2 import iter_source_files
+        from project_graph import relink_project
+        from source_versions import source_id_for
+
+        wiki, _, _ = _paths()
+        root = args.source.resolve()
+        if not root.is_dir():
+            relink.error(f"Source directory does not exist: {root}")
+        documents = {path: source_id_for(path, wiki) for path in iter_source_files(root)}
+        code_targets = {}
+        for path in (wiki / "agent_tasks").glob("code-*/todolist.json"):
+            manifest = read_json(path)
+            if not manifest.get("published_revision"):
+                continue
+            target = Path(manifest["source"]).resolve()
+            if target.is_relative_to(root):
+                code_targets[target] = manifest["metadata"]["source_id"]
+        print(json.dumps(relink_project(wiki, root, documents, code_targets), ensure_ascii=False))
 
     elif args.command == "query":
         result = traverse(args.entity, depth=1)

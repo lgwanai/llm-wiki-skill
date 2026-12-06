@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ SearchFunction = Callable[[str, int], list[dict[str, Any]]]
 ReadFunction = Callable[[str], str]
 
 MAX_SUBGOALS = 5
+MAX_LINKED_QUERIES_PER_HOP = 3
 DEFAULT_COVERAGE_THRESHOLD = 0.40
 
 _QUESTION_WORDS = (
@@ -131,10 +133,8 @@ def query_terms(text: str) -> set[str]:
     return terms
 
 
-def evidence_support_score(goal: str, content: str) -> float:
-    """Estimate how completely one document supports a retrieval subgoal."""
-    if not content:
-        return 0.0
+@lru_cache(maxsize=256)
+def _weighted_goal_variants(goal: str) -> tuple[tuple[tuple[str, int], ...], ...]:
     goal_variants = [goal]
     try:
         try:
@@ -142,21 +142,24 @@ def evidence_support_score(goal: str, content: str) -> float:
         except ImportError:
             from .query_language import cross_language_variants
 
-        goal_variants.extend(
-            cross_language_variants(
-                goal,
-                "/__llm_wiki_builtin_glossary_only__",
-                "/__llm_wiki_no_custom_glossary__",
-            )
-        )
+        goal_variants.extend(cross_language_variants(goal, None))
     except (ImportError, OSError, TypeError, ValueError):
         pass
+    return tuple(
+        tuple((_normalize(term), min(len(term), 6)) for term in query_terms(variant))
+        for variant in goal_variants
+    )
+
+
+def evidence_support_score(goal: str, content: str) -> float:
+    """Estimate how completely one document supports a retrieval subgoal."""
+    if not content:
+        return 0.0
     normalized_content = _normalize(content)
     scores: list[float] = []
-    for variant in goal_variants:
-        terms = query_terms(variant)
-        weighted_total = sum(min(len(term), 6) for term in terms)
-        matched = sum(min(len(term), 6) for term in terms if _normalize(term) in normalized_content)
+    for weighted_terms in _weighted_goal_variants(goal):
+        weighted_total = sum(weight for _, weight in weighted_terms)
+        matched = sum(weight for term, weight in weighted_terms if term in normalized_content)
         if weighted_total:
             scores.append(matched / weighted_total)
     return round(max(scores, default=0.0), 4)
@@ -231,6 +234,14 @@ def retrieval_evidence_status(
 ) -> dict[str, Any]:
     """Report which answer subgoals have direct support in retrieved pages."""
     goals = atomic_subgoals(query)
+    try:
+        from .legal_articles import requested_articles
+    except ImportError:
+        from legal_articles import requested_articles
+
+    article_numbers = requested_articles(query)
+    if article_numbers:
+        goals = [goal for goal in goals if not requested_articles(goal)]
     support: list[dict[str, Any]] = []
     for index, goal in enumerate(goals):
         best_score = 0.0
@@ -259,6 +270,21 @@ def retrieval_evidence_status(
         plan = understand_query(query)
     except (ImportError, TypeError, ValueError):
         plan = {}
+    matched_articles = {
+        page["article_number"]: str(page.get("id", ""))
+        for page in pages if page.get("article_match")
+    }
+    for number in article_numbers:
+        supporting_page = matched_articles.get(number, "")
+        support.append(
+            {
+                "id": len(support),
+                "subgoal": f"第{number}条",
+                "score": float(bool(supporting_page)),
+                "supported_by": supporting_page,
+                "satisfied": bool(supporting_page),
+            }
+        )
     combined_content = "\n".join(_page_evidence_text(page, read_content) for page in pages)
     normalized_combined = _normalize(combined_content)
     for field, label in (("jurisdictions", "jurisdiction"), ("audiences", "audience")):
@@ -345,6 +371,8 @@ def _linked_followup_candidates(
                         for marker in _RELATION_TYPE_MARKERS.get(relation_type, (relation_type,))
                     )
                 ]
+                if goals and not relevance and not relation_bonus and not matched_relation_types:
+                    continue
                 if matched_relation_types:
                     relation_bonus += 0.30
                 candidates.append(
@@ -431,6 +459,14 @@ def coverage_diverse_rank(
         )
     )
     ordered_raw: list[dict[str, Any]] = []
+    exact_articles = {}
+    for item in raw_candidates:
+        if item.get("article_match"):
+            exact_articles.setdefault(item["article_number"], item)
+    for number in plan.get("article_numbers", []):
+        if number in exact_articles:
+            ordered_raw.append(exact_articles[number])
+    raw_reservation = min(limit, max(2, len(ordered_raw)))
     requested_fields = set(plan.get("field_types", []))
     requested_pages = set(plan.get("page_numbers", []))
     for item in raw_candidates:
@@ -438,10 +474,10 @@ def coverage_diverse_rank(
         page_number = item.get("page_number")
         field_match = not requested_fields or bool(requested_fields & matched_fields)
         page_match = not requested_pages or page_number in requested_pages
-        if field_match and page_match:
+        if field_match and page_match and item not in ordered_raw:
             ordered_raw.append(item)
     ordered_raw.extend(item for item in raw_candidates if item not in ordered_raw)
-    for reserved_raw in ordered_raw[: min(2, limit)]:
+    for reserved_raw in ordered_raw[:raw_reservation]:
         reserved_raw["coverage_gain"] = sorted(set(reserved_raw["evidence_goals"]) - covered)
         covered.update(reserved_raw["evidence_goals"])
         reserved_raw.pop("_base_rank_score", None)
@@ -529,6 +565,7 @@ def run_multi_hop(
     ]
     attempted: set[str] = set()
     accumulated: dict[str, dict[str, Any]] = {}
+    original_query_key = re.sub(r"\s+", " ", query.strip()).casefold()
     hop_trace: list[dict[str, Any]] = []
     stop_reason = "max_hops_reached"
 
@@ -551,6 +588,8 @@ def run_multi_hop(
             low = min(raw_scores, default=0.0)
             for rank, result in enumerate(batch, 1):
                 item = dict(result)
+                if item.get("article_match") and key != original_query_key:
+                    item["article_match"] = False
                 raw_score = float(item.get("rerank_score", item.get("score", 0)) or 0)
                 raw_normalized = (raw_score - low) / (high - low) if high > low else 1.0 / rank
                 rank_score = 1.0 / (1.0 + 0.20 * (rank - 1))
@@ -581,6 +620,8 @@ def run_multi_hop(
                 else:
                     if combined > float(existing.get("multi_hop_score", 0)):
                         preserved_queries = existing.get("retrieval_queries", [])
+                        if existing.get("article_match"):
+                            item["article_match"] = True
                         accumulated[identity] = item
                         existing = item
                         existing["retrieval_queries"] = preserved_queries
@@ -604,13 +645,15 @@ def run_multi_hop(
         if not hop_pages:
             stop_reason = "no_new_pages"
             break
+        if hop == max_hops:
+            break
 
         followups = _linked_followup_candidates(
             hop_pages,
             attempted,
             read_content,
             goals=evidence["missing_subgoals"],
-            limit=max(limit, 5),
+            limit=MAX_LINKED_QUERIES_PER_HOP,
             relation_types=query_plan.get("relation_types", []),
         )
         frontier = [

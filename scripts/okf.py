@@ -61,7 +61,9 @@ def read_markdown(path: Path) -> tuple[dict, str, str | None]:
     if end < 0:
         return {}, text, "unclosed YAML frontmatter"
     try:
-        metadata = yaml.safe_load(text[4:end]) or {}
+        metadata = yaml.load(
+            text[4:end], Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
+        ) or {}
     except yaml.YAMLError as exc:
         return {}, text, f"invalid YAML: {exc}"
     if not isinstance(metadata, dict):

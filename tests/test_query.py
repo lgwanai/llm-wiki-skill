@@ -254,6 +254,28 @@ def test_multi_hop_stops_when_direct_evidence_is_complete(tmp_path):
     assert len(trace["hops"]) == 1
 
 
+def test_linked_search_budget_does_not_grow_with_result_limit() -> None:
+    seen: list[str] = []
+
+    def search(question: str, limit: int) -> list[dict]:
+        seen.append(question)
+        path = f"page-{len(seen)}"
+        return [{"id": path, "path": path, "score": 1}]
+
+    def content(path: str) -> str:
+        return "\n".join(
+            f"关联 [{path}-branch-{index}](/concepts/linked-{index}.md)"
+            for index in range(20)
+        )
+
+    _, trace = query_multihop.run_multi_hop(
+        "请问项目当前的额度是多少", search, content, limit=15, max_hops=3, debug=True,
+    )
+
+    assert [len(hop["queries"]) for hop in trace["hops"]] == [1, 3, 3]
+    assert len(trace["attempted_queries"]) == 7
+
+
 def test_coverage_diversity_keeps_both_comparison_sides(tmp_path):
     alpha_primary = tmp_path / "alpha-primary.md"
     alpha_duplicate = tmp_path / "alpha-duplicate.md"
@@ -468,11 +490,12 @@ def test_query_wiki_agent_mode_does_not_call_configured_llm(monkeypatch, tmp_pat
     assert "Agent Query Synthesis Task" in result["answer"]
     assert "Do **not** write Python, shell, SQL" in result["answer"]
     assert "Retrieval Evidence Coverage" in result["answer"]
-    assert "[concept](/concept.md)" in result["answer"]
+    target = query.relative_markdown_target(page, query.get_project_root())
+    assert f"[Concept]({target})" in result["answer"]
     assert result["source_details"][0]["path"] == str(page)
 
 
-def test_query_wiki_fast_mode_uses_okf_markdown_link(monkeypatch, tmp_path):
+def test_query_wiki_fast_mode_links_to_existing_file(monkeypatch, tmp_path):
     page = tmp_path / "concept.md"
     page.write_text("# Concept\n\nAnswer source.", encoding="utf-8")
     monkeypatch.setattr(
@@ -490,7 +513,8 @@ def test_query_wiki_fast_mode_uses_okf_markdown_link(monkeypatch, tmp_path):
 
     result = query.query_wiki("concept", synthesis=False)
 
-    assert "[concepts/concept](/concepts/concept.md)" in result["answer"]
+    target = query.relative_markdown_target(page, query.get_project_root())
+    assert f"[Concept]({target})" in result["answer"]
     assert "[[concepts/concept]]" not in result["answer"]
 
 
@@ -524,7 +548,8 @@ def test_query_returns_referenced_images_with_search_result(monkeypatch, tmp_pat
     assert result["images"][0]["source_id"] == "concepts/density"
     assert result["source_details"][0]["images"], "source detail missing images"
     assert result["source_details"][0]["images"][0]["alt"] == "密度测量装置"
-    assert f"![密度测量装置]({image.resolve()})" in result["answer"]
+    target = query.relative_markdown_target(image, query.get_project_root())
+    assert f"![密度测量装置]({target})" in result["answer"]
 
 
 def test_query_returns_only_query_matched_original_visual(monkeypatch, tmp_path):
@@ -589,8 +614,9 @@ visuals:
 
     assert [item["path"] for item in result["images"]] == [str(gantt.resolve())]
     assert result["visuals"][0]["id"] == "delivery-gantt"
-    assert f"![交付甘特图]({gantt.resolve()})" in result["answer"]
-    assert str(unrelated.resolve()) not in result["answer"]
+    target = query.relative_markdown_target(gantt, query.get_project_root())
+    assert f"![交付甘特图]({target})" in result["answer"]
+    assert unrelated.name not in result["answer"]
 
 
 def test_synthesis_context_includes_type_specific_visual_structure(tmp_path):

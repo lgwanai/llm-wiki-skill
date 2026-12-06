@@ -42,13 +42,8 @@ wiki status
 wiki compile ./documents/handbook.pdf
 ```
 
-默认使用 Agent 模式。当前 Agent 会读取完整来源、生成结构化知识页、建立关系和来源追溯。
-
-显式选择 Agent 模式：
-
-```bash
-wiki compile ./documents/handbook.pdf --mode agent
-```
+默认直接编译，无需选择模式或配置模型 API。普通文档由当前 Agent 读取完整来源、生成知识页并保留
+来源追溯。格式符合要求的法规 Markdown 直接在本地发布。
 
 使用已经配置的模型 API 编译：
 

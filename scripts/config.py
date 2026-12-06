@@ -82,7 +82,7 @@ DEFAULT_CONFIG = {
         "verify_answers": True,
     },
     "compile": {
-        "mode": "agent",
+        "mode": "auto",
     },
     "embeddings": {
         "enabled": False,
@@ -111,11 +111,8 @@ def find_config_file() -> Path | None:
         if config_path.exists():
             return config_path
 
-    cwd = Path.cwd()
-    for d in [cwd] + list(cwd.parents):
-        config_path = d / CONFIG_FILENAME
-        if config_path.exists():
-            return config_path
+    if config_path := find_local_config_file():
+        return config_path
 
     home_config = Path.home() / ".config" / "llm-wiki" / CONFIG_FILENAME
     if home_config.exists():
@@ -125,13 +122,9 @@ def find_config_file() -> Path | None:
 
 
 def find_local_config_file() -> Path | None:
-    """Find a project-local config file in cwd or its parents."""
-    cwd = Path.cwd()
-    for d in [cwd] + list(cwd.parents):
-        config_path = d / CONFIG_FILENAME
-        if config_path.exists():
-            return config_path
-    return None
+    """Load local configuration from the selected Wiki project."""
+    path = get_project_root() / CONFIG_FILENAME
+    return path if path.is_file() else None
 
 
 def get_project_root() -> Path:
@@ -150,14 +143,9 @@ def get_project_root() -> Path:
         _project_root_cache = Path(os.environ["LLM_WIKI_PROJECT_DIR"]).expanduser().resolve()
         return _project_root_cache
 
-    local_config = find_local_config_file()
-    if local_config:
-        _project_root_cache = local_config.parent.resolve()
-        return _project_root_cache
-
     cwd = Path.cwd()
     for d in [cwd] + list(cwd.parents):
-        if (d / ".wiki").is_dir():
+        if (d / CONFIG_FILENAME).is_file() or (d / ".wiki").is_dir():
             _project_root_cache = d.resolve()
             return _project_root_cache
 
@@ -621,7 +609,7 @@ def validate_config(config: dict) -> list[str]:
     # ── Compile ──
     compile_cfg = config.get("compile", {})
     if isinstance(compile_cfg, dict):
-        _v.check_enum("compile.mode", compile_cfg.get("mode"), ("agent", "llm"), "compile")
+        _v.check_enum("compile.mode", compile_cfg.get("mode"), ("auto", "agent", "llm"), "compile")
 
     # ── Unknown top-level keys ──
     known_keys = {

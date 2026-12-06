@@ -10,8 +10,11 @@ from decimal import Decimal
 from typing import Any
 
 _CITATION = re.compile(
-    r"(?<!!)\[[^\]\n]+\]\(<?/?(?P<markdown>[^\s():#<>]+)\.md"
-    r"(?:#[^\s)<>]*)?>?\)|\[\[(?P<wikilink>[^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]"
+    r"(?<!!)\[(?P<label>(?:\\.|[^\]\\\n])+)\]\("
+    r"(?:<(?P<wrapped>[^<>#\n]+\.md)(?P<wrapped_anchor>#[^<>\n]*)?>"
+    r"|(?P<markdown>(?:file://[^\s()#<>]+|[^\s():#<>]+)\.md)(?P<anchor>#[^\s)<>]*)?)"
+    r'''(?:[ \t]+(?P<link_title>"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\)'''
+    r"|\[\[(?P<wikilink>[^\]|#]+)(?P<wiki_anchor>#[^\]|]+)?(?:\|(?P<alias>[^\]]+))?\]\]"
 )
 _MODALITY = re.compile(
     r"(?P<deny>不可以|不允许|不准|不可|不得|严禁|禁止|"
@@ -116,9 +119,51 @@ _STOP_WORDS = {
 
 def _citation_ids(text: str) -> set[str]:
     return {
-        (match["markdown"] or match["wikilink"]).strip().removeprefix("/").removesuffix(".md")
+        (match["markdown"] or match["wrapped"] or match["wikilink"])
+        .strip().removeprefix("/").removesuffix(".md")
         for match in _CITATION.finditer(text)
     }
+
+
+def rewrite_citation_destinations(
+    text: str, destinations: dict[str, str], titles: dict[str, str] | None = None,
+) -> str:
+    """Render known local Markdown links and wikilinks, preserving heading anchors."""
+
+    def replace(match: re.Match[str]) -> str:
+        target = (match["markdown"] or match["wrapped"] or match["wikilink"]).strip()
+        if target not in destinations:
+            return match[0]
+        label = match["label"] or match["alias"] or target
+        if titles:
+            label = titles.get(target, label)
+        anchor = match["anchor"] or match["wrapped_anchor"] or match["wiki_anchor"] or ""
+        url = destinations[target] + anchor
+        if any(char.isspace() for char in url):
+            url = f"<{url}>"
+        title = f" {match['link_title']}" if match["link_title"] else ""
+        return f"[{label}]({url}{title})"
+
+    if not destinations:
+        return text
+    stripped = text.strip()
+    fenced = stripped.startswith("```json") and stripped.endswith("```")
+    if fenced:
+        stripped = stripped.removeprefix("```json").removesuffix("```").strip()
+    if stripped.startswith("{"):
+        try:
+            payload = json.loads(stripped)
+        except ValueError:
+            pass
+        else:
+            body = payload.get("answer")
+            if isinstance(body, str) and (rendered := _CITATION.sub(replace, body)) != body:
+                payload["answer"] = rendered
+                updated = json.dumps(payload, ensure_ascii=False)
+                return f"```json\n{updated}\n```" if fenced else updated
+            return text
+
+    return _CITATION.sub(replace, text)
 
 
 def answer_body(answer: str) -> str:
@@ -135,13 +180,14 @@ def answer_body(answer: str) -> str:
     return answer
 
 
-def _plain(text: str) -> str:
+def _plain(text: str, *, preserve_identifiers: bool = False) -> str:
     text = _CITATION.sub("", text)
     text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
     # Ignore positional list indices and Markdown markup, keeping dates and quantities.
     text = re.sub(r"^\s*(?:\d+[.)]|\[\d+\])(?:\s+|$)", "", text)
-    return unicodedata.normalize("NFKC", re.sub(r"[*`_]", "", text)).strip(" #|\t")
+    markup = r"[*`]" if preserve_identifiers else r"[*`_]"
+    return unicodedata.normalize("NFKC", re.sub(markup, "", text)).strip(" #|\t")
 
 
 def _terms(text: str) -> set[str]:
@@ -164,7 +210,7 @@ def _clauses(text: str) -> list[str]:
     return [part.strip() for part in _CLAUSE_BOUNDARY.split(text) if part.strip()]
 
 
-def _claim_lines(answer: str) -> list[tuple[str, set[str]]]:
+def _claim_lines(answer: str, *, preserve_identifiers: bool = False) -> list[tuple[str, set[str]]]:
     rows = []
     table_header = ""
     in_fence = False
@@ -176,7 +222,7 @@ def _claim_lines(answer: str) -> list[tuple[str, set[str]]]:
             continue
         if not line or (in_fence and not _NUMBER.search(line) and not _MODALITY.search(line)):
             continue
-        text = _plain(line).strip(" -–—:。.")
+        text = _plain(line, preserve_identifiers=preserve_identifiers).strip(" -–—:。.")
         if not text or not re.search(r"\w", text):
             continue
         if re.fullmatch(
@@ -352,19 +398,57 @@ def _modalities(text: str) -> set[str]:
     return {match.lastgroup for match in _MODALITY.finditer(text) if match.lastgroup}
 
 
+def _code_dispatch_conflicts(
+    answer: str, question: str, sources: dict[str, dict],
+) -> list[dict[str, Any]]:
+    """Check explicitly named targets against the cited instance's resolved methods."""
+    conflicts = []
+    identifier = r"[a-zA-Z_][a-zA-Z0-9_]*"
+    question_names = set(re.findall(identifier, question))
+    for statement, citations in _claim_lines(answer, preserve_identifiers=True):
+        if not re.search(r"调用|派发|使用|\b(?:calls?|invokes?|uses?)\b|→", statement, re.I):
+            continue
+        if re.search(r"不会|不是|不调用|并未|没有|\b(?:never|not)\b", statement, re.I):
+            continue
+        names = set(re.findall(identifier, statement))
+        instances = [
+            sources[source]
+            for source in sorted(citations & sources.keys())
+            if sources[source]["instance"] in (names | question_names)
+        ]
+        if len(instances) != 1:
+            continue
+        targets: dict[str, set[str]] = {}
+        for caller, target in instances[0]["routes"]:
+            if caller.rsplit(".", 1)[-1] in (question_names | names):
+                targets.setdefault(target.rsplit(".", 1)[-1], set()).add(target)
+        for name in set(re.findall(rf"{identifier}(?:\.{identifier})+", statement)):
+            expected = targets.get(name.rsplit(".", 1)[-1], set())
+            if expected and not any(item == name or item.endswith("." + name) for item in expected):
+                conflicts.append({
+                    "claim": statement[:240], "citation_ids": sorted(citations),
+                    "reason": "dispatch_target_mismatch", "target": name,
+                    "expected_targets": sorted(expected),
+                })
+    return conflicts
+
+
 def verify(
     answer: str,
     evidence: dict[str, str],
     question: str = "",
     *,
     temporal: dict[str, Any] | None = None,
+    code_dispatch: dict[str, dict] | None = None,
 ) -> dict[str, Any]:
     """Check each cited statement against the selected local evidence."""
     statements = _claim_lines(answer)
     cited = _citation_ids(answer_body(answer))
     unsupported = sorted(cited - evidence.keys())
     unverified_values = []
-    unsupported_claims = []
+    unsupported_claims = (
+        _code_dispatch_conflicts(answer, question, code_dispatch) if code_dispatch else []
+    )
     polarity_conflicts = []
     temporal_conflicts = []
     missing_citations = []

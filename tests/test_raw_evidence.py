@@ -2,14 +2,73 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
+from urllib.parse import unquote
 
+import scripts.raw_evidence as raw_evidence
 from scripts.raw_evidence import (
+    evidence_publication,
     persist_raw_evidence,
+    reindex_raw_evidence,
+    repair_evidence_image_links,
     search_raw_evidence,
     verify_evidence_bundle,
 )
+from scripts.source_versions import active_source, publish_changes
+
+
+def test_repair_legacy_images_preserves_original_evidence_after_moving_wiki(tmp_path, monkeypatch):
+    wiki = tmp_path / "original" / ".wiki"
+    assets = wiki / "pages" / "assets"
+    assets.mkdir(parents=True)
+    (assets / "原 图.png").write_bytes(b"image")
+    content = (
+        '# 原文标题\n\n![原图][figure]\n\n[figure]: <../assets/原 图.png> "原图说明"\n\n'
+        '<img src="page-001/imgs/missing.jpg" alt="Image" />\n\n原文里的证据仍可检索。\n'
+    )
+    with monkeypatch.context() as legacy:
+        legacy.setattr(raw_evidence, "_portable_evidence_images", lambda text, *_: text)
+        manifest = persist_raw_evidence(content, "captured.md", wiki)
+    bundle = Path(manifest["raw_path"]).parent
+    relative_page = (bundle / "pages" / "page-0001.md").relative_to(wiki)
+
+    assert repair_evidence_image_links(wiki) == {
+        "pages_repaired": 1, "rebased_images": 1, "missing_images": 1,
+    }
+    assert repair_evidence_image_links(wiki)["pages_repaired"] == 0
+    moved = tmp_path / "moved"
+    wiki.rename(moved)
+    page = moved / relative_page
+    text = page.read_text(encoding="utf-8")
+    target = text.split("![原图](", 1)[1].split(" ", 1)[0]
+    assert (page.parent / unquote(target)).read_bytes() == b"image"
+    assert '"原图说明")' in text
+    assert "missing.jpg" not in text
+    assert verify_evidence_bundle(page.parent.parent / "manifest.json")["coverage_complete"]
+    assert (page.parent.parent / "raw.md").read_text(encoding="utf-8") == content
+    assert search_raw_evidence("仍可检索", moved)[0]["citation_title"] == "原文标题"
+
+
+def test_ingested_evidence_keeps_a_local_copy_of_source_images(tmp_path):
+    source = tmp_path / "input"
+    source.mkdir()
+    image = source / "picture.png"
+    image.write_bytes(b"image")
+    markdown = source / "notes.md"
+    markdown.write_text(
+        '![](picture.png)\n\n<img alt="原图" src="picture.png">\n', encoding="utf-8"
+    )
+    wiki = tmp_path / "wiki"
+    manifest = raw_evidence.ingest_source_evidence(markdown, wiki)
+    image.unlink()
+    page = Path(manifest["raw_path"]).parent / "pages" / "page-0001.md"
+    text = page.read_text(encoding="utf-8")
+    target = text.split("![](", 1)[1].split(")", 1)[0]
+    assert (page.parent / target).read_bytes() == b"image"
+    assert f'src="{target}"' in text
+
 
 SOURCE = """## Page 1
 
@@ -49,6 +108,78 @@ def test_persist_raw_evidence_is_lossless_and_complete(tmp_path: Path) -> None:
     assert manifest["exact_fields_indexed"]["email"] == 1
     assert records[0]["page_number"] == 1
     assert records[1]["exact_fields"]["percentage"] == ["42%"]
+
+
+def test_article_inventory_covers_a_large_single_file_and_fails_if_a_record_is_missing(
+    tmp_path: Path,
+) -> None:
+    articles = [
+        f"第{number}条 " + f"第{number}号示例规定用于验证全文证据。" * 7
+        for number in range(1, 1261)
+    ]
+    source = "# 示例条例\n\n## 第一编 总则\n\n" + "\n".join(articles)
+    assert len(source.encode()) >= 320_000
+    manifest = persist_raw_evidence(source, "示例条例.md", tmp_path)
+    path = Path(manifest["raw_path"]).with_name("manifest.json")
+    assert manifest["articles_indexed"] == 1260
+    assert verify_evidence_bundle(path)["coverage_complete"]
+
+    hits = search_raw_evidence("示例条例第６２６、六百二十一条原文", tmp_path, limit=2)
+    assert [hit["article_number"] for hit in hits] == [626, 621]
+    assert [hit["evidence_excerpt"] for hit in hits] == [articles[625], articles[620]]
+
+    records_path = Path(manifest["records_path"])
+    records = records_path.read_bytes().splitlines(keepends=True)
+    records = b"".join(
+        record for record in records if json.loads(record).get("article_number") != 621
+    )
+    records_path.write_bytes(records)
+    manifest["records_sha256"] = hashlib.sha256(records).hexdigest()
+    manifest["locator_units_expected"] -= 1
+    manifest["locator_units_indexed"] -= 1
+    manifest["articles_indexed"] -= 1
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert not verify_evidence_bundle(path)["coverage_complete"]
+
+
+def test_reindex_retains_publication_and_full_article_across_page_breaks(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    source = (
+        "## Page 1\n\n## 第一章 总则\n\n**第六百二十一条** 首段。\n\n"
+        "## Page 2\n\n续段，依据第六百二十六条处理。\n\n"
+        "## 第二章 其他\n\n### 第六百二十六条\n\n该条正文。\n"
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(raw_evidence, "EVIDENCE_SCHEMA_VERSION", 1)
+        old = persist_raw_evidence(
+            source, "中华人民共和国民法典_全文.md", tmp_path,
+            visual_notes={1: "Reviewed figure."}, staged=True,
+        )
+    old_path = Path(old["raw_path"]).with_name("manifest.json")
+    publish_changes(
+        tmp_path, lambda: evidence_publication(tmp_path, old_path, ["concepts/overview"])
+    )
+    assert verify_evidence_bundle(old_path)["coverage_complete"]
+    persist_raw_evidence("第621条 制度内容。\n第626条 制度细节。", "公司制度.md", tmp_path)
+
+    upgraded = reindex_raw_evidence(old_path, tmp_path)
+    new_path = Path(upgraded["raw_path"]).with_name("manifest.json")
+    assert verify_evidence_bundle(new_path)["coverage_complete"]
+    assert reindex_raw_evidence(new_path, tmp_path)["revision"] == upgraded["revision"]
+    assert upgraded["source_version"] == old["source_version"]
+    assert upgraded["visual_locators_indexed"] == 1
+    assert Path(upgraded["raw_path"]).read_bytes() == Path(old["raw_path"]).read_bytes()
+    active = active_source(tmp_path, old["source_id"])
+    assert active["outputs"] == ["concepts/overview"]
+    assert active["compiled_revision"] == old["revision"]
+    hits = search_raw_evidence("民法典第621条和第六百二十六条", tmp_path, limit=2)
+    assert all(hit["source_id"] == old["source_id"] for hit in hits)
+    assert [hit["article_number"] for hit in hits] == [621, 626]
+    assert hits[0]["evidence_excerpt"].split() == [
+        "**第六百二十一条**", "首段。", "续段，依据第六百二十六条处理。",
+    ]
+    assert hits[1]["evidence_excerpt"] == "### 第六百二十六条\n\n该条正文。"
 
 
 def test_verify_evidence_bundle_detects_tampering(tmp_path: Path) -> None:

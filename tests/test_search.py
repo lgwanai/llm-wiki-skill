@@ -63,7 +63,7 @@ class TestBM25Search:
         )
         monkeypatch.setattr(search, "_BM25_CACHE_FILE", wiki / "graph" / ".bm25.json")
         monkeypatch.setattr(search, "_cache_marker", None)
-        monkeypatch.setattr(search, "_bm25_index", None)
+        search._bm25_corpus.cache_clear()
 
         results = search.bm25_search(
             "outbox retry watermark backoff",
@@ -294,7 +294,7 @@ tags:
         monkeypatch.setattr(search, "_BM25_CACHE_FILE", graph / ".bm25_index.json")
         monkeypatch.setattr(search, "_METADATA_CACHE_FILE", graph / ".metadata_index.json")
         monkeypatch.setattr(search, "_cache_marker", None)
-        monkeypatch.setattr(search, "_bm25_index", None)
+        search._bm25_corpus.cache_clear()
 
         assert search.bm25_search("alpha", str(pages))
         assert search.metadata_search("First", str(pages))
@@ -310,6 +310,33 @@ tags:
         assert search.metadata_search("Zephyr Rule", str(pages))[0]["file"] == (
             "legal/regional/second"
         )
+
+    def test_disk_indexes_reuse_unchanged_pages_across_cold_loads(self, tmp_path, monkeypatch):
+        pages = tmp_path / ".wiki" / "pages"
+        pages.mkdir(parents=True)
+        first, second = pages / "first.md", pages / "second.md"
+        first.write_text("# First\n\nalpha", encoding="utf-8")
+        second.write_text("# Second\n\nbravo", encoding="utf-8")
+        assert search.bm25_search("alpha", str(pages))
+        assert search.metadata_search("First", str(pages))
+        search._bm25_corpus.cache_clear()
+        search._cached_metadata_index.cache_clear()
+        reads = []
+        original = search._read_page_parts
+
+        def record_read(path: str) -> tuple[dict, str]:
+            reads.append(Path(path))
+            return original(path)
+
+        monkeypatch.setattr(search, "_read_page_parts", record_read)
+        assert search.metadata_search("First", str(pages))
+        assert reads == []
+        second.write_text("# Second\n\nquasar", encoding="utf-8")
+        assert search.bm25_search("quasar", str(pages))[0]["file"] == "second"
+        assert reads == [second]
+        first.unlink()
+        assert not search.bm25_search("alpha", str(pages))
+        assert reads == [second]
 
     def test_search_doctor_reports_metadata_items(self, tmp_path, monkeypatch):
         wiki = tmp_path / ".wiki"
@@ -453,7 +480,7 @@ class TestEvalRetrieval:
         monkeypatch.setattr(search, "_BM25_CACHE_FILE", wiki / "graph" / ".bm25_index.json")
         monkeypatch.setattr(search, "_METADATA_CACHE_FILE", wiki / "graph" / ".metadata_index.json")
         monkeypatch.setattr(search, "_cache_marker", None)
-        monkeypatch.setattr(search, "_bm25_index", None)
+        search._bm25_corpus.cache_clear()
         monkeypatch.setattr(search, "_entities_cache", None)
         monkeypatch.setattr(search, "_edges_cache", None)
 

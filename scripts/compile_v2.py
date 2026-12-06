@@ -41,6 +41,9 @@ for _import_path in (str(_PROJECT_ROOT), str(_SCRIPT_DIR)):
 sys.path.insert(0, str(_PROJECT_ROOT))
 sys.path.insert(1, str(_SCRIPT_DIR))
 from _llm_utils import call_llm, get_chunk_threshold, llm_fuse_pages
+from code_wiki.compile import code_target, create_code_task
+from code_wiki.model import CODE_EXTENSIONS, IGNORED_DIRECTORIES
+from code_wiki.relationships import merge_source_edges, page_link_targets
 from compile_todo import (
     create_manifest,
     sha256_file,
@@ -56,13 +59,15 @@ from config import (
     get_wiki_dir,
     model_connection_issues,
 )
-from epub import epub_to_markdown
+from legal_articles import article_spans, statute_outline
+from media_compile import create_media_worklist, media_kind
 from source_versions import (
     active_source,
     atomic_bytes,
     json_bytes,
     publication_view,
     publish_changes,
+    read_json,
     source_id_for,
     strip_secrets,
 )
@@ -873,7 +878,8 @@ def strip_sensitive(content: str) -> str:
 
 
 def is_text_source(path: Path) -> bool:
-    return path.suffix.lower() in TEXT_EXTENSIONS
+    suffix = path.suffix.lower()
+    return suffix in TEXT_EXTENSIONS or suffix in CODE_EXTENSIONS
 
 
 def is_image_source(path: Path) -> bool:
@@ -891,6 +897,7 @@ def is_document_source(path: Path) -> bool:
 def is_supported_source(path: Path) -> bool:
     return path.is_file() and (
         is_text_source(path) or is_image_source(path) or is_document_source(path)
+        or bool(media_kind(path))
     )
 
 
@@ -1039,7 +1046,8 @@ def iter_source_files(root: Path, max_depth: int | None = None) -> list[Path]:
         depth = len(rel_parts)
 
         dirnames[:] = sorted(
-            d for d in dirnames if d not in SKIP_DIR_NAMES and not (current_path / d).is_symlink()
+            d for d in dirnames if d not in SKIP_DIR_NAMES and d not in IGNORED_DIRECTORIES
+            and not (current_path / d).is_symlink() and (current_path / d).resolve() != WIKI_DIR.resolve()
         )
 
         if max_depth is not None and depth >= max_depth:
@@ -1203,16 +1211,10 @@ def _clean_image_target(target: str) -> str:
 
 def _local_image_path(target: str, base_dir: Path) -> Path | None:
     """Resolve a local Markdown image target, leaving remote/data URLs alone."""
-    cleaned = _clean_image_target(target)
-    lowered = cleaned.lower()
-    if lowered.startswith(("http://", "https://", "data:", "blob:")):
-        return None
-    if lowered.startswith("file://"):
-        cleaned = cleaned[7:]
-    candidate = Path(cleaned).expanduser()
-    if not candidate.is_absolute():
-        candidate = base_dir / candidate
-    return candidate.resolve()
+    from markdown_assets import local_image_target
+
+    candidate = local_image_target(_clean_image_target(target))
+    return (base_dir / candidate).resolve() if candidate is not None else None
 
 
 def _rewrite_markdown_image_targets(content: str, rewrite: Callable[[str, str], str]) -> str:
@@ -1240,6 +1242,12 @@ def _persist_source_image_references(content: str, source_path: Path) -> str:
     cleaned independently of an exported bundle. Copying them under
     ``pages/assets`` makes image references first-class, portable OKF artifacts.
     """
+    from markdown_assets import (
+        local_image_target,
+        relative_markdown_target,
+        rewrite_markdown_images,
+    )
+
     destination_dir = PAGES_DIR / "assets" / _source_media_key(source_path)
     # OKF pages always live one directory below ``pages`` (``concepts/`` or
     # ``entities/``), so a link relative to that depth is portable across both
@@ -1248,8 +1256,11 @@ def _persist_source_image_references(content: str, source_path: Path) -> str:
     page_anchor = (PAGES_DIR / "concepts").resolve()
 
     def persist(target: str, _alt: str) -> str:
-        local_path = _local_image_path(target, source_path.parent)
-        if local_path is None or not local_path.is_file():
+        local = local_image_target(target)
+        if local is None:
+            return target
+        local_path = (source_path.parent / local).resolve()
+        if not local_path.is_file():
             return target
         destination_dir.mkdir(parents=True, exist_ok=True)
         destination = destination_dir / local_path.name
@@ -1258,9 +1269,9 @@ def _persist_source_image_references(content: str, source_path: Path) -> str:
             destination = destination_dir / f"{local_path.stem}-{suffix}{local_path.suffix}"
         if local_path != destination and not destination.exists():
             shutil.copy2(local_path, destination)
-        return Path(os.path.relpath(destination.resolve(), page_anchor)).as_posix()
+        return relative_markdown_target(destination.resolve(), page_anchor)
 
-    return _rewrite_markdown_image_targets(content, persist)
+    return rewrite_markdown_images(content, persist)
 
 
 def _source_page_image_map(content: str) -> dict[int, list[tuple[str, str]]]:
@@ -2830,6 +2841,8 @@ def _read_epub_for_compile(source_path: Path) -> str:
     """Convert EPUB to Markdown while materializing all referenced images."""
     media_key = _source_media_key(source_path)
     assets_dir = WIKI_DIR / "source" / "epub_assets" / media_key
+    from epub import epub_to_markdown
+
     content = strip_secrets(epub_to_markdown(source_path, assets_dir))
     markdown_dir = WIKI_DIR / "source" / "epub_markdown" / media_key
     markdown_dir.mkdir(parents=True, exist_ok=True)
@@ -3212,12 +3225,12 @@ def _read_agent_visible_source(source_path: Path) -> tuple[str, bool]:
 
 def infer_source_type(path: Path) -> str:
     """Return a lightweight hint only; final source type belongs to the Agent."""
+    suffix = path.suffix.lower()
+    if suffix in CODE_EXTENSIONS:
+        return "code"
     name_lower = path.name.lower()
     if "chat" in name_lower or "conversation" in name_lower:
         return "conversation"
-    suffix = path.suffix.lower()
-    if suffix in {".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java", ".sql"}:
-        return "code"
     if suffix in {".md", ".markdown", ".rst", ".adoc", ".html", ".htm"}:
         return "article"
     return "doc"
@@ -3231,6 +3244,8 @@ def create_agent_compile_task(
     depth: int | None = None,
     *,
     prepared_content: str | None = None,
+    directory_sources: list[Path] | None = None,
+    code_plan: dict | None = None,
 ) -> dict:
     """Create an Agent-readable compile task without calling configured models.
 
@@ -3241,6 +3256,12 @@ def create_agent_compile_task(
     if not path.exists():
         raise FileNotFoundError(f"Source not found: {source_path}")
     _assert_safe_source_location(path)
+
+    if path.is_file() and media_kind(path):
+        snapshot = path if dry_run else _agent_source_snapshot(path)
+        return create_media_worklist(
+            WIKI_DIR, path, snapshot, "" if dry_run else _source_identity(path), dry_run=dry_run,
+        )
 
     WIKI_DIR.mkdir(parents=True, exist_ok=True)
     task_dir = WIKI_DIR / "agent_tasks"
@@ -3259,7 +3280,8 @@ def create_agent_compile_task(
         base_revision = active_source(WIKI_DIR, source_id).get("revision", "") if source_id else ""
     if path.is_dir():
         try:
-            sources = iter_source_files(path, max_depth=depth)
+            sources = (directory_sources if directory_sources is not None
+                       else iter_source_files(path, max_depth=depth))
         except PermissionError as e:
             raise PermissionError(
                 f"Cannot read source directory: {e}. Check directory permissions."
@@ -3346,14 +3368,32 @@ def create_agent_compile_task(
             base_revision=base_revision,
         )
     todo_items: list[dict[str, Any]] = []
+    if code_plan is not None:
+        code_id = source_id_for(path, WIKI_DIR)
+        code_item = {
+            "id": "project-code",
+            "label": f"{path.name} — source code",
+            "source_path": str(path.resolve()),
+            "source_id": code_id,
+            "code_worklist": True,
+            "child_manifest": code_plan.get("todo"),
+        }
+        if revision := code_plan.get("published_revision"):
+            with publication_view(WIKI_DIR):
+                active = active_source(WIKI_DIR, code_id)
+            if active.get("revision") != revision:
+                raise ValueError("Code revision changed while preparing directory compile. Retry.")
+            code_item.update(status="completed", outputs=active["outputs"], code_revision=revision)
+        todo_items.append(code_item)
 
     if path.is_dir():
-        for index, snapshot in enumerate(snapshots, start=1):
+        for index, (source, snapshot) in enumerate(zip(sources, snapshots), start=1):
             todo_items.append(
                 {
                     "id": f"source-{index:04d}",
                     "label": snapshot.name,
                     "source_path": str(snapshot),
+                    "original_path": str(source.resolve()),
                     "artifact_path": str(snapshot),
                     "artifact_sha256": sha256_file(snapshot),
                     "source_bytes": snapshot.stat().st_size,
@@ -3448,6 +3488,7 @@ def create_agent_compile_task(
                     if raw_evidence_manifest else None
                 ),
                 "directory_worklist": path.is_dir(),
+                "project_root": str(path.resolve()) if path.is_dir() else None,
                 "study_material": study_material,
                 "ordered_execution": True,
                 "raw_evidence_records": (
@@ -3589,6 +3630,9 @@ This task was generated in Agent mode. Do not call the configured LLM API.
   too large for one read, process it in slices within the same task.
 - For a directory worklist, run Agent compile on each listed snapshot. Complete and verify
   that child worklist, then record it on the parent with `complete --child <child-todolist>`.
+  For a `code_worklist` item, use the existing `child_manifest` and its sibling `task.md`.
+  An item already marked completed has a verified code revision and may be left as recorded.
+  Run document snapshot children with `--type {source_type}` to preserve the selected mode.
 - For a single-source worklist, write OKF pages only under **Staged pages**. Use the
   published wiki for read-only reference. Keep page IDs relative to the staging directory.
 - Each output needs a YAML frontmatter list `source_citations`. For each todo item it covers,
@@ -3717,6 +3761,9 @@ This task was generated in Agent mode. Do not call the configured LLM API.
   and `# Citations` have their OKF conventional meanings when applicable.
 - Cross-concept relationships use standard Markdown links, preferably absolute
   bundle-relative links such as `[Orders](/tables/orders.md)`. Do not use wikilinks.
+- For a document in a code project, link to published code and document pages
+  wherever the text supports the connection. Use the exact Concept ID and explain
+  the connection next to the link. Directory verification also indexes explicit file references.
 - Prefer high-quality compiled pages over raw chunks. This is not a RAG ingestion step.
 
 ## Data Fidelity (数据保真 — non-negotiable)
@@ -4735,8 +4782,16 @@ def _add_cross_page_overlap(chunks: list[str]) -> list[str]:
 
 
 def _split_by_paragraphs(text: str, max_tokens: int, lang: str = "en") -> list[str]:
-    """Fallback: split an oversized chunk by blank-line-separated paragraphs."""
-    paragraphs = text.split("\n\n")
+    """Split oversized sections at article or paragraph boundaries."""
+    article_starts = [start for _, _, start, _ in article_spans(text)]
+    if len(article_starts) > 1:
+        boundaries = sorted({0, *article_starts, len(text)})
+        paragraphs = [
+            text[start:end].strip()
+            for start, end in zip(boundaries, boundaries[1:])
+        ]
+    else:
+        paragraphs = text.split("\n\n")
     chunks: list[str] = []
     current = ""
     for para in paragraphs:
@@ -5699,6 +5754,10 @@ def compile_source(
     _assert_safe_source_location(source_file)
     if source_file.is_dir():
         return compile_path(source_path, source_type=source_type, force=force, dry_run=dry_run)
+    if media_kind(source_file):
+        return create_agent_compile_task(
+            source_path, source_type=source_type, force=force, dry_run=dry_run,
+        )
 
     with _COMPILE_LOCK:
         return _compile_file(source_file, source_type, force, dry_run)
@@ -6577,9 +6636,171 @@ def _get_compile_workers() -> int:
     return 1  # safe default: serial
 
 
+def _compile_structured_statute(source: Path, *, force: bool, dry_run: bool) -> dict | None:
+    """Publish the original statute hierarchy and exact articles without model generation."""
+    if not source.is_file() or source.suffix.casefold() not in {".md", ".markdown"}:
+        return None
+    try:
+        content = strip_secrets(source.read_bytes().decode("utf-8"))
+    except UnicodeDecodeError:
+        return None
+    if (
+        MARKDOWN_IMAGE_RE.search(content)
+        or re.search(r"<(?:img|svg|picture)\b|^\s*(?:```|~~~)", content, re.I | re.M)
+        or _source_page_numbers(content)
+        or not (statute := statute_outline(content))
+    ):
+        return None
+    outline, article_count = statute
+    result = {
+        "source": str(source),
+        "mode": "structured",
+        "articles_indexed": article_count,
+        "pages_created": len(outline),
+        "pages_updated": 0,
+        "dry_run": dry_run,
+    }
+    if dry_run:
+        return result
+
+    from raw_evidence import EVIDENCE_SCHEMA_VERSION, persist_raw_evidence, verify_evidence_bundle
+
+    wiki = WIKI_DIR.resolve()
+    source_path = source.resolve()
+    source_id = _source_identity(source_path)
+    source_version = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    page_prefix = f"concepts/statute-{source_id}"
+    with publication_view(wiki):
+        current = active_source(wiki, source_id)
+        prior_outputs = current.get("outputs", [])
+        evidence_path = (
+            wiki / "source" / "evidence" / current.get("source_key", "") / "manifest.json"
+        )
+        if (
+            prior_outputs
+            and not force
+            and not source_path.is_relative_to(wiki / "source" / "agent_inputs")
+            and current.get("source_version") == source_version
+            and all((wiki / "pages" / f"{output}.md").is_file() for output in prior_outputs)
+        ):
+            evidence_manifest = read_json(evidence_path)
+            if (
+                evidence_manifest.get("schema_version") == EVIDENCE_SCHEMA_VERSION
+                and evidence_manifest.get("source_id") == source_id
+                and evidence_manifest.get("source_version") == source_version
+                and evidence_manifest.get("articles_indexed") == article_count
+                and verify_evidence_bundle(evidence_path)["coverage_complete"]
+            ):
+                return {
+                    **result,
+                    "reused": True,
+                    "pages_created": 0,
+                    "coverage_complete": True,
+                    "published_revision": current["revision"],
+                }
+        if any(not output.startswith(f"{page_prefix}-") for output in prior_outputs):
+            return None
+
+    snapshot = _agent_source_snapshot(source_path)
+    if sha256_file(snapshot) != source_version:
+        raise ValueError("Source changed while preparing structured compilation. Retry the source.")
+    evidence = persist_raw_evidence(
+        content,
+        source.name,
+        wiki,
+        source_id=source_id,
+        source_version=source_version,
+        staged=True,
+        base_revision=current.get("revision", ""),
+    )
+    if evidence["articles_indexed"] != article_count:
+        raise ValueError("Structured compilation did not index every article")
+    evidence_path = Path(evidence["raw_path"]).with_name("manifest.json")
+    run_dir = wiki / "compile_runs" / f"structured-{evidence['revision']}"
+    stage = run_dir / "pages"
+    items = []
+    identifiers = [f"{page_prefix}-{index:03d}" for index in range(len(outline))]
+    children: list[list[int]] = [[] for _ in outline]
+    for index, (_, _, parent) in enumerate(outline):
+        if parent is not None:
+            children[parent].append(index)
+    titles: list[str] = []
+    for index, (label, start, parent) in enumerate(outline):
+        title = label if parent is None else f"{titles[parent]} · {label}"
+        titles.append(title)
+        end = outline[index + 1][1] if index + 1 < len(outline) else len(content)
+        text = content[start:end]
+        artifact = run_dir / "sections" / f"section-{index:03d}.md"
+        atomic_write(artifact, text)
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        citation = f"compile:{source_id}:{digest}"
+        identifier = identifiers[index]
+        frontmatter = {
+            "id": identifier,
+            "type": "rule",
+            "title": title,
+            "aliases": [label],
+            "source_citations": [{"artifact": citation, "quote": text.strip().splitlines()[0]}],
+        }
+        links = [
+            f"- 包含 [{outline[child][0]}](/{identifiers[child]}.md)" for child in children[index]
+        ]
+        if parent is not None:
+            links.insert(0, f"- 属于 [{outline[parent][0]}](/{identifiers[parent]}.md)")
+        body = strip_sensitive(text)
+        if links:
+            body = body.rstrip() + "\n\n## 条文结构\n\n" + "\n".join(links) + "\n"
+        atomic_write(
+            stage / f"{identifier}.md",
+            "---\n"
+            + yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False)
+            + "---\n\n"
+            + body,
+        )
+        items.append(
+            {
+                "label": label,
+                "status": "completed",
+                "source_path": str(snapshot),
+                "artifact_path": str(artifact),
+                "artifact_sha256": digest,
+                "source_chars": len(text),
+                "source_citation": citation,
+                "outputs": [identifier],
+            }
+        )
+
+    todo = run_dir / "todolist.json"
+    create_manifest(
+        todo,
+        source=str(source),
+        mode="structured",
+        items=items,
+        metadata={
+            "wiki_dir": str(wiki),
+            "staged_pages": str(stage),
+            "source_id": source_id,
+            "source_version": source_version,
+            "evidence_manifest": str(evidence_path),
+        },
+    )
+    checked = verify_manifest(todo)
+    if not checked["coverage_complete"]:
+        raise ValueError(f"Structured compilation failed coverage checks. See {todo}")
+    existing_ids = set(prior_outputs) & set(identifiers)
+    return {
+        **result,
+        "pages_created": len(outline) - len(existing_ids),
+        "pages_updated": len(existing_ids),
+        "coverage_complete": True,
+        "published_revision": checked["published_revision"],
+        "todo": str(todo),
+    }
+
+
 def compile_path(
     source_path: str,
-    source_type: str = "doc",
+    source_type: str | None = None,
     force: bool = False,
     depth: int | None = None,
     dry_run: bool = False,
@@ -6591,7 +6812,30 @@ def compile_path(
         raise FileNotFoundError(f"Source not found: {source_path}")
     _assert_safe_source_location(path)
 
-    if (mode or "").lower() == "agent":
+    mode = (mode or "").lower()
+    if mode in {"agent", "auto"} and source_type in {None, "auto", "code"}:
+        wiki = WIKI_DIR.resolve()
+        source_id = _source_identity(path) if path.is_file() else source_id_for(path, wiki)
+        files = code_target(path, wiki, source_id, source_type or "auto", depth)
+        if files is not None:
+            if path.is_dir() and source_type != "code":
+                documents = [
+                    source for source in iter_source_files(path, max_depth=depth)
+                    if source.suffix.lower() not in CODE_EXTENSIONS
+                ]
+                if documents:
+                    code = create_code_task(path, files, wiki, source_id, force=force, dry_run=dry_run)
+                    return create_agent_compile_task(
+                        source_path, source_type=source_type or "auto", force=force,
+                        dry_run=dry_run, depth=depth, directory_sources=documents, code_plan=code,
+                    )
+            return create_code_task(path, files, wiki, source_id, force=force, dry_run=dry_run)
+    source_type = source_type or "doc"
+    if mode == "auto" and source_type in {"auto", "doc", "article"}:
+        if result := _compile_structured_statute(path, force=force, dry_run=dry_run):
+            return result
+
+    if mode in {"agent", "auto"}:
         return create_agent_compile_task(
             source_path,
             source_type=source_type,
@@ -6600,7 +6844,7 @@ def compile_path(
             depth=depth,
         )
 
-    if source_type == "auto":
+    if source_type == "auto" and path.is_file():
         source_type = infer_source_type(path)
 
     if path.is_file():
@@ -6641,12 +6885,16 @@ def compile_path(
                     "id": f"source-{index:04d}",
                     "label": source.name,
                     "artifact_path": str(source.resolve()),
+                    "original_path": str(source.resolve()),
+                    "source_id": _source_identity(source),
                     "artifact_sha256": sha256_file(source),
                     "source_bytes": source.stat().st_size,
                 }
                 for index, source in enumerate(sources, start=1)
             ],
             metadata={
+                "wiki_dir": str(WIKI_DIR.resolve()),
+                "project_root": str(path.resolve()),
                 "ordered_execution": True,
                 "publish_only_after_verification": True,
             },
@@ -6679,7 +6927,7 @@ def compile_path(
                 executor.submit(
                     compile_source,
                     str(s),
-                    source_type=source_type,
+                    source_type=infer_source_type(s) if source_type == "auto" else source_type,
                     force=force,
                     dry_run=dry_run,
                 ): s
@@ -6710,11 +6958,14 @@ def compile_path(
                 update_task(directory_todo_path, task_id, "in_progress")
             try:
                 result = compile_source(
-                    str(source), source_type=source_type, force=force, dry_run=dry_run
+                    str(source),
+                    source_type=infer_source_type(source) if source_type == "auto" else source_type,
+                    force=force, dry_run=dry_run,
                 )
                 if result.get("needs_agent"):
                     raise RuntimeError(
-                        f"PDF requires Agent review. Complete the child worklist: {result['todo']}"
+                        f"{source.name} requires Agent review. Complete the child worklist: "
+                        f"{result['todo']}"
                     )
                 output_ids = [page["id"] for page in result.get("pages", []) if page.get("id")] or [
                     str(value) for value in result.get("output_ids", [])
@@ -6730,6 +6981,7 @@ def compile_path(
                         task_id,
                         "completed",
                         outputs=output_ids,
+                        published_revision=result.get("published_revision"),
                     )
             except Exception as e:
                 failed.append({"source": str(source), "error": str(e)})
@@ -6810,9 +7062,14 @@ def _graph_content(
     for identifier in removed:
         entities.pop(identifier, None)
     replaced = {page["id"] for page in pages} if replace_edges else set()
+    legacy_page_edge = {"source", "target", "type", "weight", "source_file"}
     edges = [
         edge for edge in edges
-        if edge["source"] not in removed | replaced and edge["target"] not in removed
+        if edge["source"] not in removed and edge["target"] not in removed
+        and not (
+            edge["source"] in replaced
+            and (edge.get("origin") == "page-link" or edge.keys() == legacy_page_edge)
+        )
     ]
     now = datetime.now(timezone.utc).isoformat()
 
@@ -6831,8 +7088,9 @@ def _graph_content(
                 "reinforcement_count": 1,
             }
         else:
-            if source_name not in entities[eid]["sources"]:
-                entities[eid]["sources"].append(source_name)
+            sources = entities[eid].setdefault("sources", [])
+            if source_name not in sources:
+                sources.append(source_name)
 
             entities[eid]["reinforcement_count"] = entities[eid].get("reinforcement_count", 1) + 1
             entities[eid]["confidence"] = min(
@@ -6844,47 +7102,24 @@ def _graph_content(
             if page.get("path"):
                 entities[eid]["path"] = page["path"]
 
+    links = []
     for page in pages:
         page_path = Path(page.get("path", ""))
-        if "_content" in page or page_path.is_file():
-            content = page.get("_content") or page_path.read_text(encoding="utf-8")
-            markdown_links = re.findall(r"\[[^\]]+\]\(([^)]+\.md)(?:#[^)]+)?\)", content)
+        if "_content" not in page and not page_path.is_file():
+            continue
+        content = page["_content"] if "_content" in page else page_path.read_text(encoding="utf-8")
+        for target, context in page_link_targets(page["id"], content):
+            if target not in removed:
+                links.append({
+                    "source": page["id"],
+                    "target": target,
+                    "type": extract_edge_type(context),
+                    "weight": 1.0,
+                    "source_file": source_name,
+                    "origin": "page-link",
+                })
 
-            for target in markdown_links:
-                target = target.strip().lower().replace(" ", "-")
-                if target.endswith(".md"):
-                    target = target.lstrip("/")[:-3]
-                if target and target != page["id"]:
-                    line_context = ""
-                    for line in content.split("\n"):
-                        line_lower = line.lower()
-                        line_normalized = line_lower.replace("-", " ")
-                        if (
-                            f"[[{target}" in line_normalized
-                            or f"[[{target.replace('-', ' ')}" in line_normalized
-                            or f"](/{target}.md" in line_lower
-                            or f"]({target}.md" in line_lower
-                        ):
-                            line_context = line
-                            break
-
-                    edge_type = extract_edge_type(line_context) if line_context else "relates_to"
-
-                    edge = {
-                        "source": page["id"],
-                        "target": target,
-                        "type": edge_type,
-                        "weight": 1.0,
-                        "source_file": source_name,
-                    }
-
-                    existing = [
-                        e for e in edges if e["source"] == page["id"] and e["target"] == target
-                    ]
-                    if not existing:
-                        edges.append(edge)
-
-    return entities, {"edges": edges}
+    return entities, {"edges": merge_source_edges(edges, links)}
 
 
 def update_graph(pages: list, source_name: str, *, removed: set[str] | None = None) -> None:
@@ -6982,15 +7217,16 @@ def main() -> None:
     parser.add_argument(
         "--type",
         dest="source_type",
-        default="doc",
+        default=None,
         choices=["auto", "doc", "article", "code", "conversation"],
-        help='Source type; "auto" infers from file extension (Agent mode recommended)',
+        help="Source type; auto detects code files and code projects",
     )
     parser.add_argument(
         "--mode",
-        choices=["agent", "llm"],
+        choices=["auto", "agent", "llm"],
         default=None,
         help=(
+            "Auto compiles supported statutes locally and uses Agent for other sources. "
             "Agent uses the current AI assistant. LLM requires a configured endpoint, "
             "model, and API key when the service requires one."
         ),
@@ -7029,25 +7265,24 @@ def main() -> None:
         _os.environ["LLM_WIKI_COMPILE_WORKERS"] = str(max(1, args.jobs))
     if args.chunk_tokens is not None:
         os.environ["LLM_WIKI_CHUNK_TOKENS"] = str(max(4_000, args.chunk_tokens))
-    config_mode = get_config().get("compile", {}).get("mode", "agent")
-    mode = args.mode or config_mode or "agent"
+    config = get_config()
+    config_mode = config.get("compile", {}).get("mode", "auto")
+    mode = args.mode or config_mode or "auto"
 
     if args.source is None and args.text is None:
         parser.error("provide a source file/dir, --text TEXT, or - (stdin)")
+    if args.text is None and args.source and Path(args.source).is_file():
+        if media_kind(Path(args.source)):
+            mode = "agent"
     if mode == "llm":
-        if issues := model_connection_issues():
-            print("LLM setup is required before compiling.", file=sys.stderr)
-            for issue in issues:
-                print(f"- {issue}", file=sys.stderr)
-            print("See CONFIGURATION.md and run wiki config --check.", file=sys.stderr)
-            raise SystemExit(2)
-    else:
-        print(
-            "Agent mode uses the current AI assistant. A standalone wiki API key is optional "
-            "in this mode. Run with --mode llm for unattended use with a configured model.",
-            file=sys.stderr,
-            flush=True,
-        )
+        if issues := model_connection_issues(config):
+            if args.mode == "llm":
+                print("LLM setup is required before compiling.", file=sys.stderr)
+                for issue in issues:
+                    print(f"- {issue}", file=sys.stderr)
+                print("See CONFIGURATION.md and run wiki config --check.", file=sys.stderr)
+                raise SystemExit(2)
+            mode = "auto"
 
     if not args.dry_run:
         try:
@@ -7077,9 +7312,12 @@ def main() -> None:
     pages_created = result.get("pages_created", 0)
     pages_updated = result.get("pages_updated", 0)
     if result.get("mode") == "agent":
-        print(f"\nAgent compile task created for {result['source']}")
+        label = "Code compile" if result.get("code_compile") else "Agent compile"
+        print(f"\n{label} task created for {result['source']}")
         print(f"  → {result['agent_task']}")
         print(f"  → Todo: {result.get('todo')} ({result.get('tasks_total', 0)} ordered tasks)")
+        if result.get("code_compile"):
+            print(f"  → {result['retained']} unchanged code pages, {result['removed']} removed")
         print(
             "  → No configured LLM was called. The current Agent must execute every todo "
             "and pass the final completeness check."
@@ -7088,6 +7326,31 @@ def main() -> None:
             print(
                 "  → Source text was not extracted; Agent must inspect it or ask for readable content."
             )
+        return
+    if result.get("mode") == "code":
+        detail = (
+            f"{result['files_found']} files, {result['tasks_total']} planned pages, "
+            f"{result['retained']} unchanged, {result['removed']} removed"
+        )
+        if result.get("dry_run"):
+            print(f"Code compile preview: {detail}")
+        else:
+            action = "Reused" if result.get("reused") else "Published"
+            print(f"{action} code revision: {detail}")
+            print(f"  → published_revision: {result['published_revision']}")
+        for warning in result["warnings"]:
+            print(f"  → {warning}")
+        return
+    if result.get("mode") == "structured":
+        pages = pages_created + pages_updated
+        if result.get("dry_run"):
+            print(f"Structured compile preview: {pages} pages, {result['articles_indexed']} articles")
+        else:
+            action = "Reused verified revision" if result.get("reused") else f"Published {pages} pages"
+            print(f"{action}: {result['articles_indexed']} verified articles; no model call.")
+            print(f"  → published_revision: {result['published_revision']}")
+            if result.get("todo"):
+                print(f"  → Todo: {result['todo']} (verified)")
         return
     if result.get("directory"):
         failed = len(result.get("failed", []))

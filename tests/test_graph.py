@@ -45,6 +45,35 @@ class TestBuildEdges:
             assert "target" in edge
             assert "type" in edge
 
+    def test_rebuild_keeps_structured_edges_and_resolves_native_page_paths(self, tmp_path):
+        pages = tmp_path / "pages"
+        (pages / "concepts" / "guides").mkdir(parents=True)
+        (pages / "code").mkdir()
+        path = pages / "concepts/guides/Quickstart.md"
+        path.write_text(
+            "---\ntype: concept\ntitle: Quickstart\n---\n\n"
+            "Uses [Worker](../../code/Worker%20Loop.md#calls).\n"
+            "See [External](https://example.com/unused.md).\n"
+            "\n```md\n[Sample](/code/Fake.md)\n```\n",
+            encoding="utf-8",
+        )
+        (pages / "code/Worker Loop.md").write_text("---\ntype: code\ntitle: Worker\n---\n")
+        directory = tmp_path / "graph"
+        directory.mkdir()
+        edge_file = directory / "edges.json"
+        explicit = {
+            "source": "concepts/guides/Quickstart",
+            "target": "code/Worker Loop",
+            "type": "references",
+            "origin": "project-reference",
+        }
+        edge_file.write_text(json.dumps({"edges": [explicit]}))
+
+        entities, edges = graph.rebuild_graph(pages)
+        assert set(entities) == {"concepts/guides/Quickstart", "code/Worker Loop"}
+        assert edges == [explicit, {**explicit, "type": "uses", "origin": "page-link"}]
+        assert graph.rebuild_graph(pages)[1] == edges
+
 
 class TestTraverse:
     def test_bfs_from_entity(self, wiki_dir, sample_entities):

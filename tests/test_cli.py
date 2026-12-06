@@ -349,7 +349,10 @@ def test_llm_compile_checks_credentials_before_creating_source(tmp_path, script,
     env.pop("LLM_WIKI_DIR", None)
     env.pop("WIKI_PREFLIGHT_TEST_KEY_MISSING", None)
     result = subprocess.run(
-        [sys.executable, str(project / "scripts" / script), *prefix, "--text", "fixture"],
+        [
+            sys.executable, str(project / "scripts" / script), *prefix,
+            "--mode", "llm", "--text", "fixture",
+        ],
         cwd=tmp_path,
         env=env,
         text=True,
@@ -360,6 +363,38 @@ def test_llm_compile_checks_credentials_before_creating_source(tmp_path, script,
     assert "before compiling" in result.stderr
     assert "WIKI_PREFLIGHT_TEST_KEY_MISSING" in result.stderr
     assert not (tmp_path / ".wiki").exists()
+
+
+@pytest.mark.parametrize("saved_llm_mode", [False, True])
+@pytest.mark.parametrize(
+    ("script", "prefix"),
+    [("compile_v2.py", []), ("wiki.py", ["compile"])],
+)
+def test_compile_defaults_to_agent_without_model_settings(tmp_path, script, prefix, saved_llm_mode):
+    config_path = tmp_path / "wiki_config.yaml"
+    if saved_llm_mode:
+        config_path.write_text(
+            "compile:\n  mode: llm\nmodel:\n  provider: openai\n  model: test-model\n"
+            "  api_key: ${WIKI_PREFLIGHT_TEST_KEY_MISSING}\n",
+            encoding="utf-8",
+        )
+    wiki_dir = tmp_path / ".wiki"
+    env = {**os.environ, "LLM_WIKI_CONFIG": str(config_path), "LLM_WIKI_DIR": str(wiki_dir)}
+    for name in ("WIKI_PREFLIGHT_TEST_KEY_MISSING", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
+        env.pop(name, None)
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    result = subprocess.run(
+        [sys.executable, str(scripts / script), *prefix, "--text", "Example article."],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Agent compile task created" in result.stdout
+    assert "LLM setup" not in result.stderr
+    assert len(list(wiki_dir.glob("agent_tasks/*/todolist.json"))) == 1
 
 
 def test_config_check_hides_credentials_and_accepts_keyless_ollama(tmp_path):

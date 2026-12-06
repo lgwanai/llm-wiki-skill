@@ -33,17 +33,23 @@ _SECRET_PATTERNS = (
 )
 
 
-def strip_secrets(content: str) -> str:
+def strip_secrets(content: str, *, preserve_lines: bool = False) -> str:
     """Redact credential values while preserving quoted field syntax."""
 
     def redact_field(match: re.Match[str]) -> str:
         quote = '"' if match[2] is not None else "'" if match[3] is not None else ""
         return f"{match[1]}{quote}[REDACTED]{quote}"
 
+    def redact_value(match: re.Match[str], replacement: str) -> str:
+        return replacement + ("\n" * match[0].count("\n") if preserve_lines else "")
+
     # Handle named fields before replacing token-shaped values with placeholders.
     for pattern, replacement in reversed(_SECRET_PATTERNS):
+        if replacement is None:
+            content = re.sub(pattern, redact_field, content, flags=re.DOTALL)
+            continue
         content = re.sub(
-            pattern, redact_field if replacement is None else replacement, content, flags=re.DOTALL
+            pattern, lambda match: redact_value(match, replacement), content, flags=re.DOTALL
         )
     return content
 
@@ -59,7 +65,8 @@ def source_id_for(path: Path, wiki_dir: Path) -> str:
 
 
 def atomic_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.parent.is_dir():
+        path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temp = Path(name)
     try:
@@ -167,6 +174,11 @@ def _recover(wiki_dir: Path) -> None:
 _read_state = threading.local()
 
 
+def publication_read_memo(wiki_dir: Path) -> dict | None:
+    """Return scratch storage for the current consistent read, when one is active."""
+    return getattr(_read_state, "memo", {}).get(wiki_dir.resolve())
+
+
 @contextmanager
 def publication_view(wiki_dir: str | Path) -> Iterator[None]:
     """Read a consistent wiki and recover a publication interrupted mid-write."""
@@ -179,10 +191,13 @@ def publication_view(wiki_dir: str | Path) -> Iterator[None]:
         with _file_lock(root, write=False):
             if not _journal(root).exists():
                 _read_state.roots = held | {root}
+                previous_memo = getattr(_read_state, "memo", {})
+                _read_state.memo = {**previous_memo, root: {}}
                 try:
                     yield
                 finally:
                     _read_state.roots = held
+                    _read_state.memo = previous_memo
                 return
         with _file_lock(root, write=True):
             _recover(root)

@@ -23,6 +23,12 @@ from typing import Any
 from uuid import uuid4
 
 try:
+    from .legal_articles import article_spans, requested_articles
+    from .markdown_assets import (
+        local_image_target,
+        relative_markdown_target,
+        rewrite_markdown_images,
+    )
     from .source_versions import (
         active_path,
         active_source,
@@ -36,6 +42,12 @@ try:
         strip_secrets,
     )
 except ImportError:
+    from legal_articles import article_spans, requested_articles
+    from markdown_assets import (
+        local_image_target,
+        relative_markdown_target,
+        rewrite_markdown_images,
+    )
     from source_versions import (
         active_path,
         active_source,
@@ -49,13 +61,20 @@ except ImportError:
         strip_secrets,
     )
 
-EVIDENCE_SCHEMA_VERSION = 1
+EVIDENCE_SCHEMA_VERSION = 2
 _LOCATOR_RE = re.compile(
     r"^##[ \t]+(?P<kind>Page|Slide|EPUB Section|第)(?=[ \t\d])[ \t]*"
     r"(?P<number>\d+)?[ \t]*(?:页|张)?(?P<label>[^\n]*)$",
     re.MULTILINE | re.IGNORECASE,
 )
+_MEDIA_LOCATOR_RE = re.compile(
+    r"^##[ \t]+(?P<kind>Media window)[ \t]+(?P<number>\d+)[^\n]*$",
+    re.MULTILINE,
+)
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
+_EMPTY_OCR_IMAGE_WRAPPER = re.compile(
+    r'^<div style="text-align: center;">[ \t]*</div>[ \t]*\n?', re.M
+)
 _TABLE_LINE_RE = re.compile(r"^\s*\|.*\|\s*$")
 _FOOTNOTE_RE = re.compile(
     r"^\s*(?:\[\^?[^]]+\]:|(?:footnote|note|fn)\s*\d*\s*[:.]|\*{1,3}\s+)\s*(.+)$",
@@ -98,8 +117,9 @@ def _atomic_write(path: Path, content: str) -> None:
     atomic_bytes(path, content.encode("utf-8"))
 
 
-def _locator_units(content: str) -> list[dict[str, Any]]:
-    matches = list(_LOCATOR_RE.finditer(content))
+def _locator_units(content: str, *, media_timeline: bool = False) -> list[dict[str, Any]]:
+    locator_pattern = _MEDIA_LOCATOR_RE if media_timeline else _LOCATOR_RE
+    matches = list(locator_pattern.finditer(content))
     if not matches:
         return [
             {
@@ -113,14 +133,43 @@ def _locator_units(content: str) -> list[dict[str, Any]]:
     for index, match in enumerate(matches):
         end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
         heading = match.group(0).strip()
+        kind = match.group("kind").casefold().replace(" ", "_")
         number = int(match.group("number")) if match.group("number") else index + 1
         units.append(
             {
-                "locator_type": match.group("kind").casefold().replace(" ", "_"),
+                "locator_type": kind,
                 "locator": heading.lstrip("# "),
-                "page_number": number,
+                "page_number": None if media_timeline else number,
                 "text": content[match.start() : end].strip(),
             }
+        )
+    return units
+
+
+def _evidence_units(
+    content: str, schema_version: int, *, media_timeline: bool = False,
+    code_evidence: bool = False,
+) -> list[dict[str, Any]]:
+    if schema_version not in (1, 2):
+        raise ValueError(f"Unsupported evidence schema {schema_version}")
+    if code_evidence:
+        try:
+            from .code_wiki.evidence import evidence_units
+        except ImportError:
+            from code_wiki.evidence import evidence_units
+        return evidence_units(content)
+    units = _locator_units(content, media_timeline=media_timeline)
+    if schema_version == 2 and not media_timeline:
+        units.extend(
+            {
+                "locator_type": "article",
+                "locator": label,
+                "page_number": None,
+                "article_number": number,
+                # Page headings inserted by document extraction are metadata.
+                "text": _LOCATOR_RE.sub("", content[start:end]).strip(),
+            }
+            for number, label, start, end in article_spans(content)
         )
     return units
 
@@ -182,6 +231,46 @@ def extract_exact_fields(text: str) -> dict[str, list[str]]:
     }
 
 
+def _portable_evidence_images(
+    content: str,
+    page: Path,
+    wiki: Path,
+    counts: Counter[str],
+    assets: dict[str, bytes],
+    source_dir: Path | None = None,
+) -> str:
+    """Put local images beside the evidence pages for portable Markdown previews."""
+    bases = [page.parent, wiki / "pages" / "concepts", page.parent.parent]
+    asset_dir = page.parent / "assets"
+    if source_dir is not None:
+        bases.insert(0, source_dir)
+
+    def rebase(target: str, _alt: str) -> str | None:
+        local = local_image_target(target)
+        if local is None:
+            return target
+        for base in bases:
+            image = (base / local).resolve()
+            if not image.is_file() or (source_dir is None and not image.is_relative_to(wiki)):
+                continue
+            if image.parent != asset_dir:
+                data = image.read_bytes()
+                digest = hashlib.sha256(data).hexdigest()
+                image = asset_dir / f"{digest[:32]}{image.suffix.lower()}"
+                if assets.get(image.relative_to(wiki).as_posix()) != data and (
+                    not image.is_file() or image.read_bytes() != data
+                ):
+                    assets[image.relative_to(wiki).as_posix()] = data
+            relative = relative_markdown_target(image, page.parent)
+            if relative != target:
+                counts["rebased_images"] += 1
+            return relative
+        counts["missing_images"] += 1
+        return None
+
+    return _EMPTY_OCR_IMAGE_WRAPPER.sub("", rewrite_markdown_images(content, rebase))
+
+
 def persist_raw_evidence(
     content: str,
     source_name: str,
@@ -193,10 +282,14 @@ def persist_raw_evidence(
     staged: bool = False,
     base_revision: str | None = None,
     revision: str | None = None,
+    media_timeline: bool = False,
+    code_evidence: bool = False,
+    image_source_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Write a complete evidence revision and optionally make it searchable."""
     wiki_root = Path(wiki_dir).expanduser().resolve()
-    content = strip_secrets(content)
+    if not code_evidence:
+        content = strip_secrets(content)
     source_name = strip_secrets(source_name)
     source_id = source_id or _sha256_text(f"name:{source_name}")[:24]
     source_version = source_version or _sha256_text(content)
@@ -212,7 +305,10 @@ def persist_raw_evidence(
     raw_path = root / "raw.md"
     records_path = root / "evidence.jsonl"
     manifest_path = root / "manifest.json"
-    units = _locator_units(content)
+    units = _evidence_units(
+        content, EVIDENCE_SCHEMA_VERSION, media_timeline=media_timeline,
+        code_evidence=code_evidence,
+    )
     notes = {number: strip_secrets(note) for number, note in (visual_notes or {}).items()}
     if notes.keys() - {unit["page_number"] for unit in units}:
         raise ValueError("Reviewed observations must refer to existing source pages or slides")
@@ -225,15 +321,25 @@ def persist_raw_evidence(
     for index, unit in enumerate(units, start=1):
         unit_text = str(unit["text"])
         observation = notes.get(unit["page_number"], "").strip()
-        fields = extract_exact_fields(unit_text)
-        tables = list(dict.fromkeys([*_tables(unit_text), *_tables(observation)]))
-        footnotes = _footnotes(unit_text)
-        field_totals.update({name: len(values) for name, values in fields.items()})
-        table_total += len(tables)
-        footnote_total += len(footnotes)
+        fields = {} if code_evidence else extract_exact_fields(unit_text)
+        tables = (
+            [] if code_evidence
+            else list(dict.fromkeys([*_tables(unit_text), *_tables(observation)]))
+        )
+        footnotes = [] if code_evidence else _footnotes(unit_text)
+        if unit["locator_type"] != "article":
+            field_totals.update({name: len(values) for name, values in fields.items()})
+            table_total += len(tables)
+            footnote_total += len(footnotes)
         page_name = f"page-{index:04d}.md"
         page_path = pages_dir / page_name
         title = f"{source_name} — {unit['locator']}"
+        if code_evidence:
+            longest_run = max((len(run) for run in re.findall(r"`+", unit_text)), default=0)
+            fence = "`" * max(3, longest_run + 1)
+            excerpt = f"{fence}\n{unit_text}\n{fence}"
+        else:
+            excerpt = unit_text.rstrip()
         page_content = (
             "---\n"
             "type: source_evidence\n"
@@ -245,10 +351,17 @@ def persist_raw_evidence(
             f"timestamp: {datetime.now(timezone.utc).isoformat()}\n"
             "---\n"
             f"# {title}\n\n"
-            f"{unit_text.rstrip()}\n"
+            f"{excerpt}\n"
         )
         if observation:
             page_content += f"\n### Reviewed visual observations\n\n{observation}\n"
+        image_assets: dict[str, bytes] = {}
+        if not code_evidence:
+            page_content = _portable_evidence_images(
+                page_content, page_path, wiki_root, Counter(), image_assets, image_source_dir,
+            )
+        for relative, data in image_assets.items():
+            atomic_bytes(wiki_root / relative, data)
         _atomic_write(page_path, page_content)
         record = {
             "schema_version": EVIDENCE_SCHEMA_VERSION,
@@ -265,11 +378,16 @@ def persist_raw_evidence(
             "text_sha256": _sha256_text(unit_text),
             "page_sha256": _sha256_text(page_content),
             "reviewed_visual": observation,
-            "headings": _headings(unit_text),
+            "headings": [] if code_evidence else _headings(unit_text),
             "exact_fields": fields,
             "tables": tables,
             "footnotes": footnotes,
         }
+        if unit["locator_type"] == "article":
+            record["article_number"] = unit["article_number"]
+        if code_evidence:
+            record["code_locator"] = unit["code_locator"]
+            record["code_routes"] = unit["code_routes"]
         records.append(record)
 
     _atomic_write(
@@ -293,6 +411,7 @@ def persist_raw_evidence(
         "source_chars": len(content),
         "locator_units_expected": len(units),
         "locator_units_indexed": len(records),
+        "articles_indexed": sum(record["locator_type"] == "article" for record in records),
         "tables_indexed": table_total,
         "visual_locators_indexed": sum(bool(record["reviewed_visual"]) for record in records),
         "footnotes_indexed": footnote_total,
@@ -303,6 +422,10 @@ def persist_raw_evidence(
         "raw_path": str(raw_path),
         "coverage_complete": source_sha256 == raw_copy_sha256 and len(units) == len(records),
     }
+    if media_timeline:
+        manifest["media_timeline"] = True
+    if code_evidence:
+        manifest["code_evidence"] = True
     _atomic_write(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False))
     if not manifest["coverage_complete"]:
         raise RuntimeError(f"raw evidence coverage verification failed for {source_name}")
@@ -325,7 +448,11 @@ def verify_evidence_bundle(manifest_path: str | Path) -> dict[str, Any]:
         raw_matches = _sha256_text(raw) == manifest["source_sha256"]
         record_bytes = (root / "evidence.jsonl").read_bytes()
         records = [json.loads(line) for line in record_bytes.splitlines() if line]
-        units = _locator_units(raw)
+        schema_version = manifest.get("schema_version", 1)
+        units = _evidence_units(
+            raw, schema_version, media_timeline=manifest.get("media_timeline", False),
+            code_evidence=manifest.get("code_evidence", False),
+        )
         complete = (
             raw_matches
             and len(units) == len(records) == manifest["locator_units_expected"]
@@ -334,6 +461,10 @@ def verify_evidence_bundle(manifest_path: str | Path) -> dict[str, Any]:
                 or hashlib.sha256(record_bytes).hexdigest() == manifest["records_sha256"]
             )
         )
+        if schema_version == 2:
+            complete = complete and manifest.get("articles_indexed") == sum(
+                unit["locator_type"] == "article" for unit in units
+            )
         for index, (unit, record) in enumerate(zip(units, records), start=1):
             page = f"page-{index:04d}.md"
             complete = (
@@ -342,6 +473,9 @@ def verify_evidence_bundle(manifest_path: str | Path) -> dict[str, Any]:
                 and record["source_key"] == root.name == manifest["source_key"]
                 and record.get("source_id") == manifest.get("source_id")
                 and record.get("source_version") == manifest.get("source_version")
+                and record.get("article_number") == unit.get("article_number")
+                and record.get("code_locator") == unit.get("code_locator")
+                and record.get("code_routes") == unit.get("code_routes")
                 and all(record.get(field) == unit[field] for field in (
                     "locator", "locator_type", "page_number", "text",
                 ))
@@ -362,7 +496,45 @@ def verify_evidence_bundle(manifest_path: str | Path) -> dict[str, Any]:
         "raw_copy_sha256_matches": raw_matches,
         "locator_units_expected": manifest.get("locator_units_expected", 0),
         "locator_units_indexed": len(records),
+        "articles_indexed": manifest.get("articles_indexed", 0),
     }
+
+
+def repair_evidence_image_links(wiki_dir: str | Path) -> dict[str, int]:
+    """Repair generated locator pages while retaining the archived extraction and its index."""
+    wiki = Path(wiki_dir).expanduser().resolve()
+    counts: Counter[str] = Counter()
+
+    def prepare() -> dict[str, bytes]:
+        changes: dict[str, bytes] = {}
+        for path in sorted((wiki / "source" / "evidence").glob("*/manifest.json")):
+            records_path = path.with_name("evidence.jsonl")
+            records = [json.loads(line) for line in records_path.read_bytes().splitlines() if line]
+            pages = {}
+            for row in records:
+                page = path.parent / "pages" / f"{Path(row['id']).name}.md"
+                original = page.read_text(encoding="utf-8")
+                repaired = _portable_evidence_images(original, page, wiki, counts, changes)
+                if repaired != original:
+                    row["page_sha256"] = _sha256_text(repaired)
+                    pages[page.relative_to(wiki).as_posix()] = repaired.encode("utf-8")
+            if not pages:
+                continue
+            if not verify_evidence_bundle(path)["coverage_complete"]:
+                raise ValueError(
+                    f"Cannot repair evidence with invalid checksums: {path.parent.name}"
+                )
+            manifest = read_json(path)
+            record_bytes = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in records)
+            manifest["records_sha256"] = _sha256_text(record_bytes)
+            changes.update(pages)
+            changes[records_path.relative_to(wiki).as_posix()] = record_bytes.encode("utf-8")
+            changes[path.relative_to(wiki).as_posix()] = json_bytes(manifest)
+            counts["pages_repaired"] += len(pages)
+        return changes
+
+    publish_changes(wiki, prepare)
+    return dict.fromkeys(("pages_repaired", "rebased_images", "missing_images"), 0) | dict(counts)
 
 
 def evidence_publication(
@@ -399,6 +571,43 @@ def evidence_publication(
             "source_name": manifest["source_name"],
         })
     }
+
+
+def reindex_raw_evidence(manifest_path: str | Path, wiki_dir: str | Path) -> dict[str, Any]:
+    """Upgrade active source evidence from its saved extraction and retain compiled pages."""
+    wiki = Path(wiki_dir).expanduser().resolve()
+    path = Path(manifest_path).expanduser().resolve()
+    if path.name != "manifest.json" or path.parent.parent != wiki / "source" / "evidence":
+        raise ValueError("Expected an evidence manifest within this wiki")
+    with publication_view(wiki):
+        manifest = read_json(path)
+        source_id = manifest["source_id"]
+        current = active_source(wiki, source_id)
+        if current.get("source_key") != path.parent.name:
+            raise ValueError("Reindexing requires the active source evidence manifest")
+        if not verify_evidence_bundle(path)["coverage_complete"]:
+            raise ValueError("Source evidence did not pass integrity verification")
+        if manifest.get("schema_version", 1) == EVIDENCE_SCHEMA_VERSION:
+            return manifest
+        raw = (path.parent / "raw.md").read_bytes().decode("utf-8")
+        records = (
+            json.loads(line) for line in (path.parent / "evidence.jsonl").read_bytes().splitlines()
+            if line
+        )
+        notes = {
+            record["page_number"]: record["reviewed_visual"]
+            for record in records
+            if record.get("reviewed_visual")
+        }
+    upgraded = persist_raw_evidence(
+        raw, manifest["source_name"], wiki, visual_notes=notes,
+        source_id=source_id, source_version=manifest["source_version"],
+        staged=True, base_revision=current["revision"],
+        code_evidence=manifest.get("code_evidence", False),
+    )
+    new_path = Path(upgraded["raw_path"]).with_name("manifest.json")
+    publish_changes(wiki, lambda: evidence_publication(wiki, new_path))
+    return upgraded
 
 
 def attach_reviewed_visual_evidence(
@@ -477,11 +686,14 @@ def _query_terms(query: str) -> list[str]:
 def _query_page_numbers(query: str) -> set[int]:
     numbers = {
         int(value)
-        for value in re.findall(
-            r"(?:\b(?:page|slide)|页|第)\s*[-(]?\s*(\d{1,4})(?!\d)",
+        for match in re.findall(
+            r"(?:\b(?:page|slide)|页)\s*[-(]?\s*(\d{1,4})(?!\d)"
+            r"|第\s*(\d{1,4})\s*[页頁]",
             query,
             re.IGNORECASE,
         )
+        for value in match
+        if value
     }
     lowered = query.casefold()
     if "second cover" in lowered or "第二封面" in query:
@@ -588,7 +800,8 @@ def _load_records(wiki_dir: str | Path) -> tuple[tuple[dict[str, Any], ...], Cou
                     if not (path.parent / "manifest.json").is_file():
                         continue
                 stat = path.stat()
-                signature.append((path, stat.st_mtime_ns, stat.st_size, stat.st_ino))
+                revision = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
+                signature.append((path, *revision))
             except (OSError, ValueError):
                 continue
         return _cached_records(tuple(signature))
@@ -596,23 +809,15 @@ def _load_records(wiki_dir: str | Path) -> tuple[tuple[dict[str, Any], ...], Cou
 
 @lru_cache(maxsize=2)
 def _cached_records(
-    signature: tuple[tuple[Path, int, int, int], ...],
+    signature: tuple[tuple[Path, int, int, int, int], ...],
 ) -> tuple[tuple[dict[str, Any], ...], Counter[str]]:
     records: list[dict[str, Any]] = []
     vocabulary: Counter[str] = Counter()
-    for path, _, _, _ in signature:
+    for path, *_ in signature:
         try:
             for line in path.read_text(encoding="utf-8").splitlines():
                 if line.strip() and isinstance(record := json.loads(line), dict):
                     searchable = str(record.get("text", ""))
-                    fields = record.get("exact_fields", {})
-                    if "money" in fields or "元" in searchable:
-                        # Old evidence bundles may already contain an OCR formula
-                        # misclassified as money. Correct it when loading the index.
-                        if amounts := _exact_values(searchable, "money"):
-                            fields["money"] = amounts
-                        else:
-                            fields.pop("money", None)
                     if observation := record.get("reviewed_visual"):
                         searchable += "\n" + observation
                     text = searchable.casefold()
@@ -1038,6 +1243,7 @@ def search_raw_evidence(
             compounds.update(term for term in _query_terms(variant) if term in vocabulary)
     terms, corrections = _fuzzy_term_expansion(sorted(set(terms) | compounds), vocabulary)
     phrases = _query_phrases(query, corrections)
+    article_order = {number: index for index, number in enumerate(requested_articles(query))}
     page_numbers = set((plan or {}).get("page_numbers", [])) or _query_page_numbers(query)
     slide_numbers = {int(n) for n in re.findall(r"\bslide\s*[-(]?\s*(\d{1,4})(?!\d)", query, re.I)}
     if slide_numbers:
@@ -1045,6 +1251,29 @@ def search_raw_evidence(
     field_types = set((plan or {}).get("field_types", [])) or _requested_field_types(query)
     structural_terms = set((plan or {}).get("structural_terms", []))
     lowered_query = query.casefold()
+    code_names = set(re.findall(r"[a-z_][a-z0-9_]*", lowered_query))
+    code_focus: dict[tuple[str, str], int] = {}
+    for record in records:
+        code = record.get("code_locator")
+        if not code:
+            continue
+        key = (record["source_key"], record["locator"])
+        if record["locator"].casefold() in lowered_query:
+            code_focus[key] = 4
+        routes = record.get("code_routes")
+        if routes is None or code["symbol"].casefold() not in code_names:
+            continue
+        code_focus[key] = 4
+        for route in routes:
+            caller = route["caller"].rsplit(".", 1)[-1].casefold()
+            evidence = route.get("evidence", ())
+            if caller in code_names or route.get("binding"):
+                for locator in [route["site"], *evidence]:
+                    related = (record["source_key"], locator)
+                    priority = 2 if caller in code_names else 1
+                    if route.get("binding") and evidence and locator == evidence[0]:
+                        priority += 1
+                    code_focus[related] = max(code_focus.get(related, 0), priority)
     # An explicitly mentioned file stem or a distinctive proper name at its
     # start should not lose to incidental vocabulary in an unrelated document.
     proper_names = {name.casefold() for name in re.findall(r"\b[A-Z][a-zA-Z]{3,}\b", query)}
@@ -1057,6 +1286,35 @@ def search_raw_evidence(
         if (len(stem) >= 4 and stem in lowered_query)
         or (lead_names[name] in proper_names and lead_counts[lead_names[name]] == 1)
     }
+    if article_order:
+        document_titles = {}
+        for record in records:
+            if record["locator_type"] == "document":
+                title = next(
+                    (
+                        heading["title"]
+                        for heading in record.get("headings", [])
+                        if heading["level"] == 1
+                    ),
+                    "",
+                )
+                if title:
+                    document_titles[record["source_name"]] = title.casefold()
+        article_source_matches = {}
+        for name, stem in stems.items():
+            titles = {re.sub(r"[_ -](?:全文|全本)$", "", stem), document_titles.get(name, "")}
+            titles.update(title.removeprefix("中华人民共和国") for title in list(titles))
+            match_length = max(
+                (len(value) for value in titles if len(value) >= 3 and value in lowered_query),
+                default=0,
+            )
+            if match_length:
+                article_source_matches[name] = match_length
+        if article_source_matches:
+            best = max(article_source_matches.values())
+            named_sources = {
+                name for name, length in article_source_matches.items() if length == best
+            }
     role_lookup = any(role in lowered_query for role in ("defendant", "plaintiff"))
     citation_match = re.search(
         r"paper\s+by\s+(.+?)\s+published\s+in\s+((?:19|20)\d{2})",
@@ -1078,8 +1336,15 @@ def search_raw_evidence(
         for record in records
         if isinstance(record.get("page_number"), int)
     }
-    scored: list[tuple[float, dict[str, Any]]] = []
+    scored: list[tuple[int, float, dict[str, Any], dict[str, list[str]]]] = []
+    inverse_frequency = {
+        term: math.log(1 + (len(records) - df + 0.5) / (df + 0.5))
+        for term, df in document_frequency.items()
+    }
     for record, frequencies in zip(records, tokenized, strict=True):
+        if article_order and record.get("article_number") and named_sources:
+            if record["source_name"] not in named_sources:
+                continue
         text = str(record.get("text", ""))
         length = max(1, len(text))
         score = 0.0
@@ -1087,8 +1352,7 @@ def search_raw_evidence(
             tf = frequencies.get(term, 0)
             if not tf:
                 continue
-            df = document_frequency.get(term, 0)
-            idf = math.log(1 + (len(records) - df + 0.5) / (df + 0.5))
+            idf = inverse_frequency[term]
             score += idf * (tf * 2.5) / (tf + 1.5 * (0.25 + 0.75 * length / average_length))
         page_number = record.get("page_number")
         locator_boost = 0.0
@@ -1101,6 +1365,16 @@ def search_raw_evidence(
                 locator_boost += 8.0
         normalized_text = record["_normalized_text"]
         locator_boost += sum(8.0 for marker in structural_terms if marker in normalized_text)
+        if code := record.get("code_locator"):
+            locator_boost += 12 * code_focus.get((record["source_key"], record["locator"]), 0)
+            short_name = code["symbol"].rsplit(".", 1)[-1].casefold()
+            if short_name in code_names:
+                locator_boost += 5
+        article_rank = len(article_order)
+        if not named_sources or record["source_name"] in named_sources:
+            article_rank = article_order.get(record.get("article_number"), article_rank)
+        if score <= 0 and locator_boost <= 0 and article_rank == len(article_order):
+            continue
         phrase_boost = sum(
             2.5 + min(2.5, len(phrase.split()) * 0.4)
             for phrase in phrases
@@ -1119,29 +1393,57 @@ def search_raw_evidence(
             if first_author:
                 phrase_boost += 14.0
         exact_fields = record.get("exact_fields", {})
-        field_boost = sum(2.5 for field_type in field_types if exact_fields.get(field_type))
-        if score <= 0 and locator_boost <= 0:
-            continue
-        source_boost = 12.0 if record["source_name"] in named_sources else 0.0
-        total = score + locator_boost + field_boost + phrase_boost + source_boost
-        scored.append((round(total, 6), record))
-
-    scored.sort(key=lambda item: (-item[0], item[1]["source_name"], item[1]["page_number"] or 0))
-    hint_records = _hint_source_records(query, records) if scored else ()
-    hint_key = hint_records[0]["source_key"] if hint_records else None
-    answer_hints = _deterministic_answer_hints(query, hint_records) if hint_records else []
-    if answer_hints:
-        answer_hints = [{**hint, "source_key": hint_key} for hint in answer_hints]
-    results: list[dict[str, Any]] = []
-    for total, record in scored[:limit]:
-        text = record["text"]
-        page_number = record["page_number"]
-        exact_fields = record.get("exact_fields", {})
         matched_fields = {
             field_type: list(exact_fields[field_type])
             for field_type in field_types
             if exact_fields.get(field_type)
         }
+        if "money" in field_types and not code and ("money" in exact_fields or "元" in text):
+            # Correct legacy OCR math classifications only for money lookups.
+            if amounts := _exact_values(text, "money"):
+                matched_fields["money"] = amounts
+            else:
+                matched_fields.pop("money", None)
+        field_boost = 2.5 * len(matched_fields)
+        source_boost = 12.0 if record["source_name"] in named_sources else 0.0
+        total = score + locator_boost + field_boost + phrase_boost + source_boost
+        scored.append((article_rank, round(total, 6), record, matched_fields))
+
+    scored.sort(
+        key=lambda item: (item[0], -item[1], item[2]["source_name"], item[2]["page_number"] or 0)
+    )
+    seen_code = set()
+    distinct = []
+    for item in scored:
+        record = item[2]
+        if record.get("code_locator"):
+            location = (record["source_key"], record["locator"])
+            if location in seen_code:
+                continue
+            seen_code.add(location)
+        distinct.append(item)
+    scored = distinct
+    # Give each requested number a slot before accepting duplicate article numbers.
+    if article_order:
+        first_matches = {}
+        other_matches = []
+        for item in scored:
+            rank = item[0]
+            if rank < len(article_order) and rank not in first_matches:
+                first_matches[rank] = item
+            else:
+                other_matches.append(item)
+        scored = [*first_matches.values(), *other_matches]
+    document_records = tuple(record for record in records if not record.get("code_locator"))
+    hint_records = _hint_source_records(query, document_records) if scored else ()
+    hint_key = hint_records[0]["source_key"] if hint_records else None
+    answer_hints = _deterministic_answer_hints(query, hint_records) if hint_records else []
+    if answer_hints:
+        answer_hints = [{**hint, "source_key": hint_key} for hint in answer_hints]
+    results: list[dict[str, Any]] = []
+    for article_rank, total, record, matched_fields in scored[:limit]:
+        text = record["text"]
+        page_number = record["page_number"]
         neighbor_evidence = []
         if isinstance(page_number, int):
             for offset in (-2, -1, 1, 2):
@@ -1156,7 +1458,12 @@ def search_raw_evidence(
                             "text": _excerpt(str(neighbor.get("text", "")), terms, 1000),
                         }
                     )
-        excerpt = _excerpt(text, terms)
+        article_match = article_rank < len(article_order)
+        excerpt = text if article_match else _excerpt(text, terms)
+        article_title = next(
+            (heading["title"] for heading in record.get("headings", []) if heading["level"] == 1),
+            Path(record["source_name"]).stem,
+        )
         results.append(
             {
                 "file": record["id"],
@@ -1164,6 +1471,9 @@ def search_raw_evidence(
                 "path": record["path"],
                 "type": "source_evidence",
                 "name": f"{record['source_name']} — {record['locator']}",
+                "citation_title": (
+                    record["locator"] if record.get("code_locator") else article_title
+                ),
                 "score": round(total, 6),
                 "stream": "raw",
                 "text": excerpt,
@@ -1173,6 +1483,13 @@ def search_raw_evidence(
                 "source_version": record.get("source_version"),
                 "page_number": page_number,
                 "locator": record["locator"],
+                **({
+                    "code_locator": record["code_locator"],
+                    "code_routes": record.get("code_routes"),
+                    "code_focus": code_focus.get((record["source_key"], record["locator"]), 0),
+                } if record.get("code_locator") else {}),
+                "article_number": record.get("article_number"),
+                "article_match": article_match,
                 "matched_fields": matched_fields,
                 "reviewed_visual": _excerpt(record.get("reviewed_visual", ""), terms),
                 "tables": list(record.get("tables", [])),
@@ -1217,6 +1534,7 @@ def ingest_source_evidence(
     return persist_raw_evidence(
         content, source.name, wiki, source_id=source_id_for(source, wiki),
         source_version=hashlib.sha256(source.read_bytes()).hexdigest(),
+        image_source_dir=source.parent,
     )
 
 
@@ -1238,6 +1556,11 @@ def main() -> int:
     visual.add_argument("--wiki-dir", required=True)
     verify = subparsers.add_parser("verify")
     verify.add_argument("manifest")
+    reindex = subparsers.add_parser("reindex", help="Upgrade an active evidence bundle")
+    reindex.add_argument("manifest")
+    reindex.add_argument("--wiki-dir", required=True)
+    repair = subparsers.add_parser("repair-images", help="Repair evidence page image links")
+    repair.add_argument("--wiki-dir", required=True)
     search = subparsers.add_parser("search")
     search.add_argument("query")
     search.add_argument("--wiki-dir", required=True)
@@ -1256,6 +1579,10 @@ def main() -> int:
         )
     elif args.command == "verify":
         result = verify_evidence_bundle(args.manifest)
+    elif args.command == "reindex":
+        result = reindex_raw_evidence(args.manifest, args.wiki_dir)
+    elif args.command == "repair-images":
+        result = repair_evidence_image_links(args.wiki_dir)
     else:
         result = search_raw_evidence(args.query, args.wiki_dir, args.limit)
     print(json.dumps(result, indent=2, ensure_ascii=False))

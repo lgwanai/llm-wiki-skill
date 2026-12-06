@@ -160,16 +160,21 @@ def test_default_agent_cli_uses_original_evidence_and_verifies_stdin(
 
     search = run("wiki.py", "query", "客户记录留存期限", "--mode", "agent", "--file-back", "--json")
     assert search.returncode == 0, search.stderr
-    task = Path(json.loads(search.stdout)["answer_task"])
+    result = json.loads(search.stdout)
+    target = "./.wiki/pages/concepts/policy.md"
+    assert f"[客户记录政策]({target})" in result["answer"]
+    task = Path(result["answer_task"])
+    citation = f" [客户记录政策]({target})"
     if legacy_task:
         task_data = json.loads(task.read_text(encoding="utf-8"))
         task_data.pop("calculation")
         task.write_text(json.dumps(task_data, ensure_ascii=False), encoding="utf-8")
+        citation = CITE
     bad = run(
         "query.py",
         "--verify-agent-answer",
         str(task),
-        draft="客户记录留存期限为20天。" + CITE,
+        draft="客户记录留存期限为20天。" + citation,
     )
     assert bad.returncode == 1, bad.stderr
     assert json.loads(bad.stdout)["verification"]["unverified_values"][0]["value"] == "20"
@@ -178,10 +183,36 @@ def test_default_agent_cli_uses_original_evidence_and_verifies_stdin(
         "query.py",
         "--verify-agent-answer",
         str(task),
-        draft="客户记录留存期限为120天。" + CITE,
+        draft="客户记录留存期限为120天。" + citation,
     )
     assert good.returncode == 0, good.stderr
-    assert Path(json.loads(good.stdout)["filed"]).is_file()
+    approved = json.loads(good.stdout)
+    if legacy_task:
+        assert approved["answer"] == f"客户记录留存期限为120天。 [客户记录政策]({target})"
+    else:
+        assert "answer" not in approved
+    filed = Path(approved["filed"]).read_text(encoding="utf-8")
+    assert "[客户记录政策](./policy.md)" in filed
+    assert target not in filed
+
+
+def test_encoded_raw_evidence_link_verifies_only_the_retrieved_file(tmp_path, monkeypatch):
+    evidence = tmp_path / "source" / "evidence" / "第 1 页.md"
+    evidence.parent.mkdir(parents=True)
+    evidence.write_text(POLICY, encoding="utf-8")
+    page = {"id": "source/evidence/page-0001", "path": str(evidence)}
+    answer = "客户记录留存期限为120天。 [政策]({url})"
+
+    monkeypatch.setattr(query, "get_project_root", lambda: tmp_path)
+    target = "./source/evidence/%E7%AC%AC%201%20%E9%A1%B5.md"
+    verified = query.verify_answer_evidence(answer.format(url=target), [page])
+    assert verified["status"] == "pass"
+    assert verified["cited_concepts"] == [page["id"]]
+
+    foreign = target.replace("./source/evidence/", "./other/")
+    rejected = query.verify_answer_evidence(answer.format(url=foreign), [page])
+    assert rejected["status"] == "warning"
+    assert rejected["unsupported_citations"]
 
 
 def test_agent_file_back_rejects_evidence_changed_after_retrieval(policy_wiki, monkeypatch):
@@ -199,6 +230,26 @@ def test_agent_file_back_rejects_evidence_changed_after_retrieval(policy_wiki, m
         assert list((wiki / "pages/concepts").iterdir()) == [policy]
     finally:
         Path(task["answer_task"]).unlink(missing_ok=True)
+
+
+def test_agent_cli_task_allows_only_one_correction(policy_wiki, monkeypatch) -> None:
+    _, policy = policy_wiki
+    page = {"id": "concepts/policy", "path": str(policy), "score": 1}
+    monkeypatch.setattr(query, "search_wiki", lambda *_args, **_kwargs: [page])
+    result = query.query_wiki("客户记录留存期限", mode="agent", multi_hop=False)
+    task_file = Path(result["answer_task"])
+    bad = "客户记录留存期限为20天。" + CITE
+    try:
+        first = query.verify_agent_answer(task_file, bad, limit_retries=True)
+        assert first["verification"]["status"] == "warning"
+        assert first["retry_allowed"] is True
+        second = query.verify_agent_answer(task_file, bad, limit_retries=True)
+        assert second["verification"]["status"] == "warning"
+        assert second["retry_allowed"] is False
+        with pytest.raises(ValueError, match="answer task has ended"):
+            query.verify_agent_answer(task_file, bad, limit_retries=True)
+    finally:
+        task_file.unlink(missing_ok=True)
 
 
 def test_number_binding_prefers_the_local_field_over_the_shared_subject() -> None:

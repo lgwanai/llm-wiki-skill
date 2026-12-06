@@ -179,13 +179,14 @@ to synthesize the answer.
 
 ```yaml
 compile:
-  mode: agent
+  mode: auto
 ```
 
-`agent` is the default. The current Agent reads sources, decides whether each
-source is `doc`, `article`, `code`, or `conversation`, and writes pages according
-to `schema.md`. Use `wiki compile --mode llm` only when you explicitly want the
-configured model/API path.
+`auto` is the default. It compiles structured statute Markdown locally and
+hands other sources to the current Agent. Use `wiki compile --mode agent` to
+request AI-authored wiki pages, or `wiki compile --mode llm` to use the
+configured model API. If a saved `compile.mode: llm` lacks required model
+settings, a compile command with no explicit mode uses `auto`.
 
 ### `embeddings`
 

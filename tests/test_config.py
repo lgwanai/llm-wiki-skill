@@ -127,6 +127,23 @@ def test_subdirectory_uses_nearest_existing_wiki_root(tmp_path, monkeypatch):
     assert config.get_wiki_dir() == project / ".wiki"
 
 
+def test_nested_wiki_takes_precedence_over_ancestor_configuration(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    project = tmp_path / "workspaces" / "active-project"
+    local_wiki = project / ".wiki"
+    local_wiki.mkdir(parents=True)
+    (project.parent / "wiki_config.yaml").write_text("wiki_dir: other-wiki\n", encoding="utf-8")
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("HOME", str(home))
+    for key in ("LLM_WIKI_CONFIG", "LLM_WIKI_DIR", "LLM_WIKI_PROJECT_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    config.reset_config()
+
+    assert config.find_config_file() is None
+    assert config.get_wiki_dir() == local_wiki
+
+
 def test_llm_wiki_dir_absolute_override(tmp_path, monkeypatch):
     project = tmp_path / "project-c"
     override = tmp_path / "shared-wiki"
@@ -165,7 +182,7 @@ def test_default_query_path_is_wiki_native(monkeypatch, tmp_path):
 
     query = config.get_query_config()
 
-    assert config.get_config()["compile"]["mode"] == "agent"
+    assert config.get_config()["compile"]["mode"] == "auto"
     assert query["synthesis_mode"] == "agent"
     assert query["search_streams"] == "raw,claim,metadata,bm25,visual,graph,ledger"
     assert query["llm_query_expansion"] is False

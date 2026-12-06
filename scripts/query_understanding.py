@@ -5,6 +5,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
+try:
+    from .legal_articles import requested_articles
+except ImportError:
+    from legal_articles import requested_articles
+
 _INTENT_MARKERS = {
     "structural_lookup": (
         "第几页",
@@ -12,11 +17,7 @@ _INTENT_MARKERS = {
         "第2页",
         "页码",
         "封面",
-        "page ",
-        "page(",
         "cover page",
-        "unit-",
-        "unit ",
     ),
     "exact_lookup": (
         "邮箱",
@@ -218,6 +219,9 @@ def understand_query(query: str) -> dict[str, Any]:
     lowered = query.casefold()
     temporal = query_time_context(query)
     intent = _first_matching_intent(query)
+    article_numbers = requested_articles(query)
+    if article_numbers:
+        intent = "structural_lookup"
     if temporal.get("mode") == "current" or any(marker in lowered for marker in _CURRENT_MARKERS):
         intent = "temporal_current"
     elif temporal.get("requested"):
@@ -237,11 +241,14 @@ def understand_query(query: str) -> dict[str, Any]:
 
     page_numbers = {
         int(value)
-        for value in re.findall(
-            r"(?:page|页|第|cover page)\s*[-(]?\s*(\d{1,4})",
+        for match in re.findall(
+            r"(?:\b(?:page|slide)|页)\s*[-(]?\s*(\d{1,4})(?!\d)"
+            r"|第\s*(\d{1,4})\s*[页頁]",
             query,
             re.IGNORECASE,
         )
+        for value in match
+        if value
     }
     if "second cover" in lowered or "第二封面" in query:
         page_numbers.add(2)
@@ -256,6 +263,8 @@ def understand_query(query: str) -> dict[str, Any]:
             re.IGNORECASE,
         )
     ]
+    if intent not in {"temporal_current", "temporal_as_of"} and (page_numbers or structural_terms):
+        intent = "structural_lookup"
 
     return {
         "intent": intent,
@@ -271,6 +280,7 @@ def understand_query(query: str) -> dict[str, Any]:
         "relation_types": relation_types,
         "required_evidence": _required_evidence(intent),
         "page_numbers": sorted(page_numbers),
+        "article_numbers": list(article_numbers),
         "field_types": field_types,
         "structural_terms": structural_terms,
         "raw_evidence_preferred": intent in {"exact_lookup", "structural_lookup"},

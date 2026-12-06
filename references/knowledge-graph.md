@@ -72,6 +72,7 @@ relate:
 | Type | Meaning | Example |
 |------|---------|---------|
 | `uses` | A depends on B for functionality | "Auth service uses Redis for sessions" |
+| `references` | A explicitly refers to a source file represented by B | "The setup guide references server.js" |
 | `depends_on` | A requires B to function (stronger than uses) | "API gateway depends_on Auth service" |
 | `owns` | A is responsible for B | "Sarah owns Auth Migration project" |
 | `contains` | A is composed of / includes B | "auth-service repo contains middleware.ts" |
@@ -112,6 +113,12 @@ second edge. For example:
 - Always add the reverse edge so graph traversal works in both directions
 
 ## Graph Operations
+
+Run `graph.py build` from the Wiki workspace to refresh page links and recover
+code relationships from active published evidence. The rebuild retains structured
+relationships already in the index. Use `graph.py relink <original-project>` to
+recover explicit project file references from published evidence. For both
+commands, use the absolute path to the Skill's script.
 
 ### Entity Extraction During Ingest
 

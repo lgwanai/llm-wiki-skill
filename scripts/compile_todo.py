@@ -292,6 +292,9 @@ def _agent_citation_error(wiki_pages: Path, output: str, task: dict) -> str | No
         return f"{output}: invalid staged concept: {error or 'type, title and body are required'}"
     if metadata.get("id", output) != output:
         return f"{output}: frontmatter id differs from the output Concept ID"
+    if task.get("expected_output"):
+        if output != task["expected_output"] or metadata.get("type") != "code":
+            return f"{output}: expected code Concept ID {task['expected_output']}"
     citation = task["source_citation"]
     citations = metadata.get("source_citations")
     matches = (
@@ -306,9 +309,18 @@ def _agent_citation_error(wiki_pages: Path, output: str, task: dict) -> str | No
     if not matches:
         return f"{output}: missing source_citations entry {citation}"
     if task.get("source_chars"):
-        artifact_text = " ".join(Path(task["artifact_path"]).read_text(encoding="utf-8").split())
+        raw = Path(task["artifact_path"]).read_text(encoding="utf-8")
+        if task.get("expected_output"):
+            artifact = json.loads(raw)
+            excerpts = [span["text"] for span in artifact["source_spans"]]
+            if not any(part.strip() for part in excerpts):
+                excerpts = [artifact["title"]]
+        else:
+            excerpts = [raw]
+        artifact_texts = [" ".join(part.split()) for part in excerpts]
         if not any(
-            (quote := " ".join(str(item.get("quote", "")).split())) and quote in artifact_text
+            (quote := " ".join(str(item.get("quote", "")).split()))
+            and any(quote in part for part in artifact_texts)
             for item in matches
         ):
             return f"{output}: source citation quote does not match the task artifact"
@@ -318,6 +330,13 @@ def _agent_citation_error(wiki_pages: Path, output: str, task: dict) -> str | No
 def _verify_child(parent_wiki: Path, item: dict, child_path: Path) -> list[str]:
     child = load_manifest(child_path)
     metadata = child.get("metadata", {})
+    if item.get("code_worklist"):
+        if (not metadata.get("code_compile") or metadata.get("source_id") != item["source_id"]
+                or Path(child["source"]).resolve() != Path(item["source_path"])
+                or Path(metadata["wiki_dir"]).resolve() != parent_wiki.resolve()
+                or not child.get("coverage_complete")):
+            raise ValueError("Child compile must verify this project code in the same wiki")
+        return _verified_code_outputs(parent_wiki, item, child["published_revision"])
     if (
         Path(metadata.get("wiki_dir", ".")).resolve() != parent_wiki.resolve()
         or metadata.get("source_id") != item.get("source_id")
@@ -329,9 +348,26 @@ def _verify_child(parent_wiki: Path, item: dict, child_path: Path) -> list[str]:
     return sorted({output for task in child["items"] for output in task.get("outputs", [])})
 
 
+def _verified_code_outputs(wiki: Path, item: dict, revision: str) -> list[str]:
+    active = active_source(wiki, item["source_id"])
+    if (not active.get("code_state_sha256") or not revision
+            or active.get("compiled_revision") != revision or active.get("revision") != revision):
+        raise ValueError("Project code worklist is not the active verified revision")
+    outputs = sorted(active["outputs"])
+    if any(not _agent_output_path(wiki / "pages", output).is_file() for output in outputs):
+        raise ValueError("Project code worklist has missing published outputs")
+    return outputs
+
+
 def _publish_agent(manifest: dict, wiki: Path, stage: Path) -> str:
     import compile_v2
     import yaml
+    from code_wiki.relationships import (
+        ensure_published_code_graph,
+        merge_source_edges,
+        planned_code_edges,
+        require_source_edges,
+    )
     from okf import read_markdown
     from raw_evidence import evidence_publication, verify_evidence_bundle
 
@@ -339,22 +375,62 @@ def _publish_agent(manifest: dict, wiki: Path, stage: Path) -> str:
     evidence_path = Path(metadata["evidence_manifest"])
     evidence = read_json(evidence_path)
     source_id = metadata["source_id"]
-    outputs = sorted({output for item in manifest["items"] for output in item["outputs"]})
+    written = {output for item in manifest["items"] for output in item["outputs"]}
+    retained = (
+        set(metadata.get("code_retained_outputs", [])) if metadata.get("code_compile") else set()
+    )
+    outputs = sorted(written | retained)
     live_pages = wiki / "pages"
+    already_published = False
 
     def prepare() -> dict[str, bytes | None]:
+        nonlocal already_published
         receipt = evidence_path.parent / "published.json"
         if receipt.is_file():
             if not verify_evidence_bundle(evidence_path)["coverage_complete"]:
                 raise ValueError("Published source evidence did not pass integrity verification")
+            already_published = True
             return {}
         pointer = evidence_publication(wiki, evidence_path, outputs)
         current = active_source(wiki, source_id)
         removed = set(current.get("outputs", [])) - set(outputs)
         updates = {}
         graph_pages = []
+        code_relationships = None
         changes: dict[str, bytes | None] = dict(pointer)
-        for output in outputs:
+        if metadata.get("code_compile"):
+            try:
+                from .code_wiki.model import digest
+            except ImportError:
+                from code_wiki.model import digest
+
+            state = read_json(Path(metadata["code_state"]))
+            checksum = metadata["code_state_sha256"]
+            if (
+                not evidence.get("code_evidence") or digest(state) != checksum
+                or state["outputs"] != outputs or retained & written
+            ):
+                raise ValueError("Code compile plan did not pass integrity verification")
+            if not retained <= set(current.get("outputs", [])):
+                raise ValueError("Retained code page was not published by this source")
+            for output in retained:
+                prior, _, error = read_markdown(_agent_output_path(live_pages, output))
+                if error or prior.get("source_id") != source_id or prior.get("type") != "code":
+                    raise ValueError(f"Retained code page is missing or invalid: {output}")
+            code_relationships = planned_code_edges(state, written | retained)
+            changes[
+                (evidence_path.parent / "code-state.json").relative_to(wiki).as_posix()
+            ] = json_bytes(state)
+            for location, data in pointer.items():
+                payload = json.loads(data)
+                payload["code_state_sha256"] = checksum
+                changes[location] = json_bytes(payload)
+        tasks_by_output = {
+            item["expected_output"]: item
+            for item in manifest["items"]
+            if item.get("expected_output")
+        }
+        for output in sorted(written):
             page = _agent_output_path(stage, output)
             destination = _agent_output_path(live_pages, output)
             frontmatter, body, error = read_markdown(page)
@@ -371,6 +447,9 @@ def _publish_agent(manifest: dict, wiki: Path, stage: Path) -> str:
             frontmatter["source_id"] = source_id
             frontmatter["source_version"] = evidence["source_version"]
             frontmatter.setdefault("provenance", evidence["source_name"])
+            if task := tasks_by_output.get(output):
+                frontmatter["code_symbol"] = task["code_symbol"]
+                frontmatter["code_kind"] = task["code_kind"]
             content = strip_secrets(
                 "---\n"
                 + yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False)
@@ -400,18 +479,31 @@ def _publish_agent(manifest: dict, wiki: Path, stage: Path) -> str:
                 changes[destination.relative_to(wiki).as_posix()] = None
             else:
                 removed.discard(output)
-        entities, edges = compile_v2._graph_content(
-            graph_pages, evidence["source_name"], wiki / "graph", removed, replace_edges=True
-        )
-        changes["graph/entities.json"] = json_bytes(entities)
-        changes["graph/edges.json"] = json_bytes(edges)
-        changes["pages/index.md"] = compile_v2._index_content(
-            live_pages,
-            updates,
-            removed,
-        ).encode("utf-8")
-        log = compile_v2._log_content(live_pages / "log.md", evidence["source_name"], len(outputs))
-        changes["pages/log.md"] = log.encode("utf-8")
+        pages_changed = bool(written or removed or not metadata.get("code_compile"))
+        if pages_changed or code_relationships is not None:
+            entities, edges = compile_v2._graph_content(
+                graph_pages, evidence["source_name"], wiki / "graph", removed, replace_edges=True
+            )
+            if code_relationships is not None:
+                edges["edges"] = merge_source_edges(
+                    [edge for edge in edges["edges"] if not (
+                        edge.get("origin") == "code-analysis" and edge["source"] in outputs
+                    )],
+                    code_relationships,
+                )
+                require_source_edges(code_relationships, edges["edges"])
+            changes["graph/entities.json"] = json_bytes(entities)
+            changes["graph/edges.json"] = json_bytes(edges)
+        if pages_changed:
+            changes["pages/index.md"] = compile_v2._index_content(
+                live_pages,
+                updates,
+                removed,
+            ).encode("utf-8")
+            log = compile_v2._log_content(
+                live_pages / "log.md", evidence["source_name"], len(written)
+            )
+            changes["pages/log.md"] = log.encode("utf-8")
         changes["audit.json"] = compile_v2._audit_content(
             wiki / "audit.json",
             "compile",
@@ -420,7 +512,8 @@ def _publish_agent(manifest: dict, wiki: Path, stage: Path) -> str:
                 "source_id": source_id,
                 "source_version": evidence["source_version"],
                 "pages": outputs,
-                "mode": "agent",
+                **({"pages_written": sorted(written)} if metadata.get("code_compile") else {}),
+                "mode": manifest["mode"],
                 "coverage_complete": True,
             },
         ).encode("utf-8")
@@ -434,6 +527,8 @@ def _publish_agent(manifest: dict, wiki: Path, stage: Path) -> str:
         return changes
 
     publish_changes(wiki, prepare)
+    if already_published and metadata.get("code_compile"):
+        ensure_published_code_graph(wiki, source_id, evidence["revision"])
     return evidence["revision"]
 
 
@@ -446,6 +541,7 @@ def update_task(
     note: str = "",
     error: str = "",
     child: str | Path | None = None,
+    published_revision: str | None = None,
 ) -> dict[str, Any]:
     """Update one task and persist refreshed counters."""
     if status not in VALID_STATUSES:
@@ -500,9 +596,15 @@ def update_task(
         child_path = Path(child).resolve()
         normalized_outputs = _verify_child(Path(metadata["wiki_dir"]), target, child_path)
         target["child_manifest"] = str(child_path)
+        published_revision = load_manifest(child_path)["published_revision"]
+        if target.get("code_worklist"):
+            target["code_revision"] = published_revision
+            target["outputs"] = normalized_outputs
     elif child:
         raise ValueError("Child worklists apply only to directory tasks")
 
+    if status == "completed" and target.get("expected_output") and len(normalized_outputs) != 1:
+        raise ValueError("A code task requires exactly one output")
     if status == "completed" and metadata.get("staged_pages") and normalized_outputs:
         stage = Path(metadata["staged_pages"])
         normalized_outputs = [_staged_concept_id(stage, output) for output in normalized_outputs]
@@ -515,7 +617,18 @@ def update_task(
             if cleaned_content != original_content:
                 _atomic_write_text(staged_file, cleaned_content)
 
-    if status == "completed" and normalized_outputs and not metadata.get("directory_worklist"):
+    if status == "completed" and metadata.get("media_kind"):
+        try:
+            from .media_compile import check_media_output
+        except ImportError:
+            from media_compile import check_media_output
+
+        check_media_output(manifest, normalized_outputs)
+
+    if (
+        status == "completed" and normalized_outputs and not metadata.get("directory_worklist")
+        and not (metadata.get("media_kind") or metadata.get("code_compile"))
+    ):
         target["media_fidelity"] = _finalize_agent_task_media(
             manifest,
             target,
@@ -523,6 +636,8 @@ def update_task(
         )
     if normalized_outputs:
         target["outputs"] = list(dict.fromkeys(normalized_outputs))
+    if published_revision:
+        target["child_revision"] = published_revision
     if note:
         target.setdefault("notes", []).append(strip_secrets(note))
     target["error"] = strip_secrets(error)
@@ -550,15 +665,31 @@ def verify_manifest(
     published_pages = wiki / "pages" if wiki else None
     stage = Path(metadata["staged_pages"]) if metadata.get("staged_pages") else None
     wiki_pages = stage or published_pages
+    project_root = metadata.get("project_root")
+    manifest.pop("relationships", None)
 
-    if not manifest["items"]:
+    if any(item.get("original_path") or item.get("code_worklist") for item in manifest["items"]):
+        if not project_root or wiki is None:
+            errors.append("Project worklist is missing its source root or wiki directory")
+
+    if not manifest["items"] and not (metadata.get("code_compile") and stage is not None):
         errors.append("todo list is empty")
 
     for item in manifest["items"]:
         task_id = str(item.get("id", "unknown"))
         if item.get("status") != "completed":
             errors.append(f"{task_id}: status is {item.get('status', 'pending')}")
-        if (require_outputs or stage) and not item.get("outputs"):
+        if item.get("expected_output") and item.get("outputs") != [item["expected_output"]]:
+            errors.append(f"{task_id}: expected exactly {item['expected_output']}")
+        if item.get("code_worklist") and wiki is not None:
+            if item.get("status") == "completed":
+                try:
+                    outputs = _verified_code_outputs(wiki, item, item["code_revision"])
+                    if outputs != sorted(item["outputs"]):
+                        errors.append(f"{task_id}: code outputs no longer match")
+                except (KeyError, OSError, ValueError) as exc:
+                    errors.append(f"{task_id}: code verification failed: {exc}")
+        elif (require_outputs or stage) and not item.get("outputs"):
             errors.append(f"{task_id}: no compiled outputs recorded")
         elif metadata.get("directory_worklist") and wiki is not None:
             try:
@@ -567,7 +698,7 @@ def verify_manifest(
                     errors.append(f"{task_id}: child outputs no longer match")
             except (KeyError, OSError, ValueError) as exc:
                 errors.append(f"{task_id}: child verification failed: {exc}")
-        elif manifest.get("mode") == "agent" and wiki_pages is not None:
+        elif manifest.get("mode") in {"agent", "structured"} and wiki_pages is not None:
             for output in item.get("outputs", []):
                 try:
                     output_path = _agent_output_path(wiki_pages, str(output))
@@ -589,7 +720,10 @@ def verify_manifest(
                         except (OSError, ValueError) as exc:
                             errors.append(f"{task_id}: source citation could not be checked: {exc}")
                     artifact = item.get("artifact_path")
-                    if artifact and Path(str(artifact)).suffix.lower() in {".md", ".markdown"}:
+                    if (
+                        manifest["mode"] == "agent" and artifact
+                        and Path(str(artifact)).suffix.lower() in {".md", ".markdown"}
+                    ):
                         try:
                             import compile_v2
 
@@ -619,9 +753,42 @@ def verify_manifest(
 
     if not errors and stage is not None and wiki is not None:
         try:
+            if metadata.get("media_kind"):
+                try:
+                    from .media_compile import check_media_output
+                except ImportError:
+                    from media_compile import check_media_output
+
+                check_media_output(manifest, manifest["items"][0]["outputs"], verify_source=True)
             manifest["published_revision"] = _publish_agent(manifest, wiki, stage)
         except (KeyError, OSError, ValueError) as exc:
             errors.append(f"Publication failed: {exc}")
+    if not errors and wiki is not None and project_root:
+        try:
+            from project_graph import relink_project
+
+            documents = {
+                Path(item["original_path"]): item["source_id"]
+                for item in manifest["items"] if item.get("original_path")
+            }
+            code = {
+                Path(item["source_path"]): item["source_id"]
+                for item in manifest["items"] if item.get("code_worklist")
+            }
+            verified_outputs = {
+                item["source_id"]: (
+                    item["outputs"], item.get("code_revision") or item.get("child_revision"),
+                )
+                for item in manifest["items"]
+                if item.get("original_path") or item.get("code_worklist")
+            }
+            if len(verified_outputs) != len(manifest["items"]):
+                raise ValueError("Project worklist is missing or repeats a source identity")
+            manifest["relationships"] = relink_project(
+                wiki, Path(project_root), documents, code, verified_outputs=verified_outputs,
+            )
+        except (KeyError, OSError, ValueError) as exc:
+            errors.append(f"Project relationship indexing failed: {exc}")
 
     manifest["verification"] = {
         "checked_at": utc_now(),

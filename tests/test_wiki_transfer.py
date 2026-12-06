@@ -11,6 +11,7 @@ from zipfile import ZipFile, ZipInfo
 import pytest
 
 from scripts import wiki_transfer
+from scripts.markdown_assets import relative_markdown_target
 
 PROJECT = Path(__file__).resolve().parents[1]
 PAGE = "---\ntype: Concept\ntitle: 晨星交接清单\n---\n\n晨星交接清单阐明新人交接流程。\n"
@@ -83,7 +84,8 @@ def test_share_module_through_cli_and_search_in_recipient(tmp_path: Path) -> Non
     assert (dest / "concepts/existing.md").exists()
 
     query = _wiki(receiver, "query", "流程图", "--no-synthesis")
-    assert "modules/入职/checklist" in query.stdout
+    target = relative_markdown_target(dest / "modules/入职/checklist.md", PROJECT)
+    assert f"[晨星交接清单]({target})" in query.stdout
 
     repeat = json.loads(_wiki(receiver, "okf", "import", str(archive)).stdout)
     assert (repeat["imported"], repeat["attachments"], repeat["skipped"]) == (0, 0, 4)

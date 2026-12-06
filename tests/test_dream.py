@@ -62,6 +62,7 @@ def test_worker_writes_status_and_reports_without_query_history(wiki_dir, monkey
     status = json.loads((wiki / "dream" / "status.json").read_text(encoding="utf-8"))
     assert result == "Dream complete"
     assert status["state"] == "complete"
+    assert "research_task" not in status
     # New phases produce these output files
     assert (wiki / "dream" / "20260626-light.json").exists()
     assert (wiki / "dream" / "20260626-audit.md").exists()
@@ -174,3 +175,34 @@ def test_phase_enrich_produces_report(wiki_dir, monkeypatch):
     assert result["report_path"].exists()
     content = result["report_path"].read_text(encoding="utf-8")
     assert "Dream Enrich" in content
+
+
+def test_worker_hands_external_research_to_deepresearch(wiki_dir, monkeypatch) -> None:
+    wiki = Path(wiki_dir) / ".wiki"
+    page = wiki / "pages" / "concepts" / "retrieval.md"
+    page.write_text("---\ntype: Concept\ntitle: Retrieval\n---\n\n# Retrieval\n", encoding="utf-8")
+    entry = {
+        "question": "How does information retrieval work?",
+        "sources": [{"id": "concepts/retrieval", "name": "Retrieval", "path": str(page)}],
+    }
+    monkeypatch.setattr(dream, "_read_logs", lambda days=7: [entry, entry])
+    monkeypatch.setattr(dream, "_run_search", lambda _: {"source_details": []})
+    monkeypatch.setattr(dream, "run_search_baseline", lambda *_: {})
+
+    result = dream.run_worker()
+
+    status = json.loads((wiki / "dream" / "status.json").read_text(encoding="utf-8"))
+    task = status["research_task"]
+    assert task["skill"] == "deep-research-agent" and task["state"] == "pending_agent"
+    assert "Research task pending" in result
+    assert task["path"] in result
+    report = Path(task["path"]).read_text(encoding="utf-8")
+    assert "`$deep-research-agent`) is installed" in report
+    assert "[[concepts/retrieval]]" in report
+    fallback = report.split("If DeepResearch is unavailable", 1)[1].split("chosen route", 1)[0]
+    assert fallback.index("Web Search") < fallback.index("Web Fetch")
+    assert "pages actually read as evidence" in fallback
+    assert "cannot retrieve and read sources, report the missing" in report
+    assert "leave this task pending" in report and "`status: draft`" in report
+    assert "deerflow" not in report.casefold()
+    assert list((wiki / "pages" / "concepts").iterdir()) == [page]

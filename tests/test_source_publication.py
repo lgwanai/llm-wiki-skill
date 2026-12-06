@@ -83,6 +83,70 @@ def _verify(project: Path, todo: Path) -> dict:
     return json.loads(_ok(_run(project, "compile_todo.py", "verify", todo)))
 
 
+def test_auto_compile_and_reuse_verified_statute(tmp_path: Path) -> None:
+    source = tmp_path / "法规全文备查.md"
+    text = (
+        "# 中华人民共和国测试条例\n\n> 共三条\n\n"
+        "## 第一章 总则\n第一条 示例目的。\n"
+        "## 第二章 实施\n第二条 示例期限。\n\n示例例外。\n第三条 示例实施。\n"
+    )
+    source.write_text(text, encoding="utf-8")
+    wiki = tmp_path / ".wiki"
+    preview = _ok(_run(tmp_path, "wiki.py", "compile", source, "--mode", "auto", "--dry-run"))
+    assert "3 pages, 3 articles" in preview
+    assert not (wiki / "source" / "evidence").exists()
+
+    compiled = _ok(_run(tmp_path, "wiki.py", "compile", source, "--mode", "auto"))
+    assert "Published 3 pages: 3 verified articles; no model call." in compiled
+    (todo,) = wiki.glob("compile_runs/*/todolist.json")
+    manifest = _verify(tmp_path, todo)
+    assert manifest["coverage_complete"]
+    assert manifest["mode"] == "structured"
+    assert manifest["published_revision"] in compiled
+    sections = [
+        Path(item["artifact_path"]).read_text(encoding="utf-8") for item in manifest["items"]
+    ]
+    assert "".join(sections) == text
+    assert "第二章 实施" in (wiki / "pages/index.md").read_text(encoding="utf-8")
+    hits = _query(tmp_path, "测试条例第2、3条原文")
+    assert [hit["snippet"] for hit in hits[:2]] == [
+        "第二条 示例期限。\n\n示例例外。",
+        "第三条 示例实施。",
+    ]
+
+    repeated = _ok(_run(tmp_path, "wiki.py", "compile", source, "--mode", "auto"))
+    assert "Reused verified revision" in repeated
+    assert manifest["published_revision"] in repeated
+    assert list(todo.parent.parent.glob("*/todolist.json")) == [todo]
+
+    source.write_text(text.replace("第三条 示例实施。\n", ""), encoding="utf-8")
+    fallback = _ok(_run(tmp_path, "wiki.py", "compile", source, "--mode", "auto"))
+    assert "Agent compile task created" in fallback
+    assert "published_revision" not in fallback
+    assert _query(tmp_path, "测试条例第3条原文")[0]["snippet"] == "第三条 示例实施。"
+
+
+def test_agent_publish_makes_full_articles_queryable_even_with_only_a_summary(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "中华人民共和国民法典_全文.md"
+    article_621 = "第六百二十一条 " + "这是用于回归测试的长段落。" * 340 + "\n\n例外条款。"
+    article_626 = "第六百二十六条 价款条文。"
+    source.write_text(
+        "## 第三编 合同\n\n" + article_621 + "\n" + article_626,
+        encoding="utf-8",
+    )
+    todo = _compile(tmp_path, source)
+    item = _write_concept(todo, "concepts/contract", "合同编概要", "第三编 合同")
+    _start(tmp_path, todo, item)
+    _complete(tmp_path, todo, item, "concepts/contract")
+    assert _verify(tmp_path, todo)["coverage_complete"]
+
+    found = _query(tmp_path, "详细描述民法典第626、621条法条原文")
+    assert [hit["article_number"] for hit in found[:2]] == [626, 621]
+    assert [hit["snippet"] for hit in found[:2]] == [article_626, article_621]
+
+
 def test_same_name_manuals_remain_independent_and_interrupted_update_never_publishes(tmp_path):
     wiki = tmp_path / ".wiki"
     first = tmp_path / "north" / "manual.md"

@@ -122,9 +122,11 @@ def should_include(path: Path) -> bool:
 
 
 def should_exclude(path: Path) -> bool:
+    rel = path.relative_to(ROOT).as_posix()
+    if rel in INCLUDE_FILES:
+        return False
     if not should_include(path):
         return True
-    rel = str(path.relative_to(ROOT))
     for pattern in EXCLUDE_PATTERNS:
         if path.match(pattern) or rel.startswith(pattern.rstrip("/")):
             return True

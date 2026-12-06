@@ -642,7 +642,7 @@ def test_image_link_with_title_is_persisted(tmp_path, monkeypatch):
     assert len(copied) == 1
     relative_link = os.path.relpath(copied[0], pages_dir / "concepts").replace(os.sep, "/")
     assert relative_link in rewritten
-    assert "Figure 1" not in rewritten
+    assert f'({relative_link} "Figure 1: Apparatus")' in rewritten
 
 
 def test_mineru_content_list_restores_page_boundaries(tmp_path):

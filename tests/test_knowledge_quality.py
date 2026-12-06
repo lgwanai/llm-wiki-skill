@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 
 import scripts.benchmark as benchmark
@@ -184,6 +185,37 @@ def test_claim_search_prefers_matching_scope_and_official_source(
     assert results[0]["file"] == "shanghai"
     assert results[0]["source_authority"] == 1.0
     assert results[0]["matched_claim"]["jurisdiction"] == ["上海"]
+
+
+def test_claim_search_reuses_disk_index_and_refreshes_renamed_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pages = tmp_path / "pages"
+    page = pages / "leave.md"
+    _write_page(
+        page,
+        {
+            "title": "年假制度",
+            "claims": [{"subject": "员工", "predicate": "年假天数", "value": "10天"}],
+        },
+        "# 年假制度\n",
+    )
+    monkeypatch.setattr(search, "_CLAIM_CACHE_FILE", tmp_path / "claims.json")
+    cold = search.claim_search("员工年假天数", str(pages))
+    assert cold[0]["file"] == "leave"
+
+    search._load_claim_index.cache_clear()
+
+    def unexpected_build(_pages_dir: str) -> list[dict]:
+        pytest.fail("A fresh process should reuse the persisted claim index")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(search, "build_claim_index", unexpected_build)
+        assert search.claim_search("员工年假天数", str(pages)) == cold
+
+    page.rename(pages / "leave-policy.md")
+    refreshed = search.claim_search("员工年假天数", str(pages))
+    assert refreshed[0]["file"] == "leave-policy"
 
 
 def test_compiled_claim_is_retrievable_through_official_query_pipeline(
