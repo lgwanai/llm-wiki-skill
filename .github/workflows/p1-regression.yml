@@ -25,7 +25,7 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install test dependencies
         run: python -m pip install '.[dev]'
-      - name: Replay both hint settings and check Wiki write-back
+      - name: Replay both historical answer sets and check Wiki write-back
         run: >-
           python -m pytest -v --tb=short
           tests/test_p1_mixed_wiki.py tests/test_answer_verification.py

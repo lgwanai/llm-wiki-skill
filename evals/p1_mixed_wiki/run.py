@@ -26,6 +26,7 @@ REPO = HERE.parents[1]
 ANSWER_HEADER = "## Retrieved Wiki Documents\n"
 DOCUMENT = re.compile(r"^## DOC (\d+):", re.MULTILINE)
 TERM_SPACES = re.compile(r"\s+")
+LEGACY_HINT_HEADER = "### Deterministic source calculation"
 
 
 def write_json(path: Path, value: Any) -> None:
@@ -151,7 +152,7 @@ def capture_query(case: Case, citations: dict) -> dict[str, Any]:
         "evidence": evidence,
         "time_ms": elapsed,
         "as_of": result["temporal_context"]["as_of"],
-        "hint_exposed": "### Deterministic source calculation" in context,
+        "hint_exposed": LEGACY_HINT_HEADER in context,
     }
 
 
@@ -168,8 +169,7 @@ def write_packet(
         f"# Packet {label}",
         "Use only the evidence under each question. Identify the exact scope and effective date.",
         "If the retrieved documents do not support the requested answer, refuse rather than guess.",
-        "Use an evidence number that contains the supporting fact itself. An extracted hint is "
-        "a lead to check against the source, especially when several documents are present.",
+        "Use an evidence number that contains the supporting fact itself.",
         "Return one JSON line per case with id, status (answer/refuse), claims, "
         "and optional reason.",
         'Claim shape: {"slot": "listed slot", "value": "short exact answer", '
@@ -208,69 +208,39 @@ def prepare(work: Path, rounds: int) -> None:
     initialize(work)
     citations, sources = ingest(work, docs)
 
-    import raw_evidence
     from query import query_wiki
 
-    original = raw_evidence._deterministic_answer_hints
-    used = set()
-    active = True
-
-    def instrument(question, records):
-        hints = original(question, records) if active else []
-        used.update(hint["kind"] for hint in hints)
-        return hints
-
-    raw_evidence._deterministic_answer_hints = instrument
     result = query_wiki("评测缓存预热", mode="agent")
     if path := result.get("answer_task"):
         Path(path).unlink(missing_ok=True)
-    rows = {"on": {}, "off": {}}
+    rows: dict[str, dict[str, Any]] = {}
     seed = Random(SEED)
     order = list(cases)
-    for repetition in range(rounds):
+    for _ in range(rounds):
         seed.shuffle(order)
-        for index, case in enumerate(order):
-            # Alternate order so neither arm systematically benefits from warm caches.
-            arms = ("on", "off") if (repetition + index) % 2 == 0 else ("off", "on")
-            for arm in arms:
-                active = arm == "on"
-                used.clear()
-                measured = capture_query(case, citations)
-                current = rows[arm].get(case.key)
-                if current is None:
-                    rows[arm][case.key] = {
-                        "evidence": measured["evidence"],
-                        "as_of": measured["as_of"],
-                        "hint_exposed": measured["hint_exposed"],
-                        "hint_kinds": sorted(used),
-                        "times_ms": [measured["time_ms"]],
-                    }
-                else:
-                    if (
-                        measured["evidence"] != current["evidence"]
-                        or sorted(used) != current["hint_kinds"]
-                    ):
-                        raise RuntimeError(f"Retrieval changed between rounds for {case.key}/{arm}")
-                    current["times_ms"].append(measured["time_ms"])
-    raw_evidence._deterministic_answer_hints = original
+        for case in order:
+            measured = capture_query(case, citations)
+            elapsed = measured.pop("time_ms")
+            row = rows.setdefault(case.key, {**measured, "times_ms": []})
+            # The default as-of timestamp advances even when the evidence is identical.
+            if (
+                measured["evidence"] != row["evidence"]
+                or measured["hint_exposed"] != row["hint_exposed"]
+            ):
+                raise RuntimeError(f"Retrieval changed between rounds for {case.key}")
+            row["times_ms"].append(elapsed)
 
-    labels = ["packet-a", "packet-b"]
-    arms = ["on", "off"]
-    Random(SEED + 1).shuffle(arms)
-    mask = dict(zip(labels, arms, strict=True))
-    for label, arm in mask.items():
-        write_packet(work / f"{label}.md", cases, rows[arm], sources, label)
+    write_packet(work / "packet.md", cases, rows, sources, "packet")
     write_json(
         work / "retrieval.json",
         {
             "fingerprint": fingerprint,
             "source_inventory": sources,
             "rounds": rounds,
-            "mask": mask,
             "rows": rows,
         },
     )
-    print(f"{len(docs)} documents, {len(cases)} questions, {rounds} timed rounds per arm")
+    print(f"{len(docs)} documents, {len(cases)} questions, {rounds} timed rounds")
     print(f"Corpus and question SHA-256 {fingerprint}")
 
 
@@ -364,7 +334,7 @@ def score_case(case: dict, retrieval: dict, draft: dict, wiki: Path) -> dict:
         {"ref": item["ref"], "doc": item["doc"], "statement": hint}
         for item in evidence.values()
         for block in re.findall(
-            r"^### Deterministic source calculation\n((?:- [^\n]+(?:\n|$))+)",
+            rf"^{re.escape(LEGACY_HINT_HEADER)}\n+((?:- [^\n]+(?:\n|$))+)",
             item["text"],
             flags=re.MULTILINE,
         )
@@ -381,7 +351,6 @@ def score_case(case: dict, retrieval: dict, draft: dict, wiki: Path) -> dict:
         "evidence_hits": recall,
         "hit_at_1": hit1,
         "as_of": retrieval["as_of"],
-        "hint_kinds": retrieval["hint_kinds"],
         "hint_exposed": retrieval["hint_exposed"],
         "visible_hints": hints,
         "top": [
@@ -423,7 +392,6 @@ def totals(rows: list[dict]) -> dict:
         "correct_refusals": [sum(row["correct_refusal"] for row in negative), len(negative)],
         "false_refusals": [sum(row["status"] == "refuse" for row in positive), len(positive)],
         "fully_supported_answers": [sum(row["fully_supported"] for row in positive), len(positive)],
-        "hint_triggered": sum(bool(row["hint_kinds"]) for row in rows),
         "hint_exposed": sum(row["hint_exposed"] for row in rows),
         "local_retrieval": measure([ms for row in rows for ms in row["retrieval_times_ms"]]),
         "verifier_pass_on_fully_supported": [
@@ -495,17 +463,25 @@ def score(work: Path, output: Path, replay_baseline: Path | None = None) -> None
     baseline = read_json(replay_baseline) if replay_baseline else None
     if baseline and baseline["corpus_sha256"] != retrieval["fingerprint"]:
         raise ValueError("Replay baseline uses a different corpus")
-    checked = {}
-    for label, arm in retrieval["mask"].items():
-        if baseline:
-            drafts = replay_drafts(baseline["arms"][arm], retrieval["rows"][arm])
-        else:
-            answer_path = work / f"{label}.answers.jsonl"
-            drafts = [
+    retrieved = retrieval["rows"]
+    if baseline:
+        prior_runs = baseline.get("runs", baseline.get("arms", {}))
+        drafts_by_run = {
+            f"replay-{name}": replay_drafts(result, retrieved)
+            for name, result in prior_runs.items()
+        }
+        if not drafts_by_run:
+            raise ValueError("Replay baseline has no draft runs")
+    else:
+        drafts_by_run = {
+            "current": [
                 json.loads(line)
-                for line in answer_path.read_text(encoding="utf-8").splitlines()
+                for line in (work / "packet.answers.jsonl").read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
+        }
+    checked = {}
+    for label, drafts in drafts_by_run.items():
         keys = Counter(draft["id"] for draft in drafts)
         if keys != Counter(case["key"] for case in cases):
             raise ValueError(f"{label} needs exactly one answer per question: {keys}")
@@ -513,7 +489,7 @@ def score(work: Path, output: Path, replay_baseline: Path | None = None) -> None
             raise ValueError(f"{label} contains an invalid answer status")
         by_id = {draft["id"]: draft for draft in drafts}
         rows = [
-            score_case(case, retrieval["rows"][arm][case["key"]], by_id[case["key"]], wiki)
+            score_case(case, retrieved[case["key"]], by_id[case["key"]], wiki)
             for case in cases
         ]
         groups = {
@@ -524,8 +500,8 @@ def score(work: Path, output: Path, replay_baseline: Path | None = None) -> None
             lang: totals([row for row in rows if not row["control"] and row["language"] == lang])
             for lang in dict.fromkeys(row["language"] for row in rows)
         }
-        elapsed = work / f"{label}.seconds.txt"
-        checked[arm] = {
+        elapsed = work / "packet.seconds.txt"
+        checked[label] = {
             "core": totals([row for row in rows if not row["control"]]),
             "control": totals([row for row in rows if row["control"]]),
             "by_group": groups,
@@ -550,24 +526,23 @@ def score(work: Path, output: Path, replay_baseline: Path | None = None) -> None
                 )
             },
             "source_inventory": retrieval["source_inventory"],
-            "timed_rounds_per_arm": retrieval["rounds"],
-            "ablation": "Disable only raw_evidence._deterministic_answer_hints in this process",
+            "timed_rounds": retrieval["rounds"],
             "synthesis": (
                 "Fixed prior host-Agent drafts; citations rebound by source and physical page"
                 if baseline
-                else "Current host Agent, one draft per case per arm, same-session batches"
+                else "Current host Agent, one draft per case"
             ),
-            "arms": checked,
+            "runs": checked,
         },
     )
     print(
         json.dumps(
             {
-                arm: {
+                label: {
                     section: result[section]
                     for section in ("core", "control", "agent_batch_wall_seconds")
                 }
-                for arm, result in checked.items()
+                for label, result in checked.items()
             },
             ensure_ascii=False,
             indent=2,

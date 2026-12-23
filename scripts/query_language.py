@@ -1,7 +1,6 @@
 """No-model cross-language query bridge for compiled OKF knowledge.
 
-The bridge prefers vocabulary already curated in page titles, aliases, tags,
-keywords, and questions. A small domain-neutral fallback glossary handles
+The bridge learns names from page titles and explicit aliases. A small fallback glossary handles
 common operational and education terms, and users can extend it through
 ``.wiki/query_lexicon.yaml`` without changing retrieval code.
 """
@@ -39,6 +38,9 @@ _BUILTIN_PAIRS: dict[str, tuple[str, ...]] = {
     "上线冻结": ("release freeze",),
     "灰度发布": ("canary release", "staged rollout"),
     "回滚审批": ("rollback approval",),
+    "交付": ("deliver", "delivery", "deliverable", "deliverables"),
+    "上线": ("rollout", "go live"),
+    "移交": ("handoff", "handed off", "handover"),
     "知识点": ("knowledge point",),
     "前置知识": ("prerequisite",),
     "先修知识": ("prerequisite",),
@@ -49,6 +51,23 @@ _BUILTIN_PAIRS: dict[str, tuple[str, ...]] = {
     "密度": ("density",),
     "质量": ("mass",),
     "体积": ("volume",),
+    "并发读写": ("concurrent reads and writes",),
+    "读写": ("read write",),
+    "写入者": ("writer",),
+    "读取者": ("reader",),
+    "写入": ("write", "writing"),
+    "读取": ("read", "reading"),
+    "并发": ("concurrent", "concurrency"),
+    "同时": ("at a time", "concurrently"),
+    "超时": ("timeout", "time out"),
+    "到期": ("expires", "expiry"),
+    "等待": ("wait", "waiting"),
+    "连接": ("connection",),
+    "锁定": ("lock", "locked"),
+    "返回": ("return", "returns"),
+    "错误码": ("error code", "result code"),
+    "错误": ("error",),
+    "数据库": ("database",),
 }
 
 _QUESTION_FILLERS = (
@@ -69,6 +88,19 @@ _QUESTION_FILLERS = (
     "并且",
     "以及",
 )
+_LANGUAGE_PREFIX = re.compile(
+    r"^\s*(?:(?:please\s+)?(?:answer\s+)?in\s+(?P<english>Chinese|English)(?:\s+please)?"
+    r"\s*[,，:：]\s*|请?用(?P<chinese>中文|英文)回答\s*[,，:：。]?\s*)",
+    re.I,
+)
+
+
+def answer_language(question: str) -> tuple[str, str]:
+    """Separate an explicit output-language instruction from the lookup."""
+    if match := _LANGUAGE_PREFIX.match(question):
+        name = (match["english"] or match["chinese"]).casefold()
+        return ("zh" if name in {"chinese", "中文"} else "en"), question[match.end():]
+    return "", question
 
 
 def _contains_cjk(text: str) -> bool:
@@ -88,7 +120,10 @@ def _as_strings(value: Any) -> list[str]:
     return [text] if text else []
 
 
-def _page_vocabulary(path: Path) -> list[str]:
+def _page_vocabulary(path: Path, parts: tuple[dict, str] | None = None) -> list[str]:
+    if parts is not None:
+        metadata, body = parts
+        return _vocabulary(metadata, body)
     try:
         raw = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
@@ -105,9 +140,13 @@ def _page_vocabulary(path: Path) -> list[str]:
                     metadata = parsed
             except yaml.YAMLError:
                 pass
-    heading = re.search(r"^#\s+(.+)$", raw, flags=re.MULTILINE)
+    return _vocabulary(metadata, raw)
+
+
+def _vocabulary(metadata: dict, body: str) -> list[str]:
+    heading = re.search(r"^#\s+(.+)$", body, flags=re.MULTILINE)
     values: list[str] = []
-    for key in ("title", "name", "aliases", "keywords", "tags", "questions"):
+    for key in ("title", "name", "aliases"):
         values.extend(_as_strings(metadata.get(key)))
     if heading:
         values.append(heading.group(1).strip())
@@ -136,6 +175,7 @@ def _custom_pairs(glossary_path: Path) -> dict[str, list[str]]:
 def _language_pairs(
     pages_dir_text: str, glossary_path_text: str,
     pages_revision: str, glossary_revision: tuple[int, ...],
+    page_paths: tuple[str, ...] | None = None,
 ) -> dict[str, tuple[str, ...]]:
     pages_dir = Path(pages_dir_text)
     forward: dict[str, list[str]] = {
@@ -144,8 +184,19 @@ def _language_pairs(
 
     from okf import iter_concepts
 
-    for path in iter_concepts(pages_dir) if pages_dir_text else []:
-        vocabulary = _page_vocabulary(path)
+    revisions = {}
+    if page_paths is None:
+        paths = iter_concepts(pages_dir) if pages_dir_text else []
+    else:
+        paths = [Path(path) for path in page_paths]
+        if paths:
+            from search import _focused_page, _page_snapshot
+
+            _, revisions = _page_snapshot(pages_dir)
+    for path in paths:
+        revision = revisions.get(str(path))
+        parts = _focused_page(str(path), pages_dir, revision).parts if revision else None
+        vocabulary = _page_vocabulary(path, parts)
         cjk_values = [value for value in vocabulary if _contains_cjk(value)]
         latin_values = [
             value for value in vocabulary if _contains_latin(value) and not _contains_cjk(value)
@@ -171,11 +222,20 @@ def _language_pairs(
     return {source: tuple(dict.fromkeys(targets)) for source, targets in forward.items() if targets}
 
 
+def _source_pattern(source: str) -> str:
+    literal = re.escape(source)
+    if source.isascii():
+        return rf"(?<![a-zA-Z0-9]){literal}(?![a-zA-Z0-9])"
+    return literal
+
+
 def _keyword_variant(query: str, matches: list[tuple[str, str]]) -> str:
     translated = query
     targets: list[str] = []
     for source, target in matches:
-        translated = re.sub(re.escape(source), f" {target} ", translated, flags=re.IGNORECASE)
+        translated = re.sub(
+            _source_pattern(source), lambda _: f" {target} ", translated, flags=re.IGNORECASE
+        )
         targets.append(target)
     for filler in _QUESTION_FILLERS:
         translated = translated.replace(filler, " ")
@@ -192,26 +252,43 @@ def cross_language_variants(
     pages_dir: str | Path | None,
     glossary_path: str | Path | None = None,
     limit: int = 3,
+    *,
+    page_paths: tuple[str, ...] | None = None,
+    include_keywords: bool = True,
 ) -> list[str]:
     """Return controlled cross-language keyword variants for one query."""
     if pages_dir is None:
-        pairs = _language_pairs("", "", "", ())
+        root, revision = "", ""
+        glossary = Path(glossary_path) if glossary_path else None
     else:
-        from search import _pages_signature
+        if page_paths == ():
+            # This call uses the built-in pairs and glossary without page aliases.
+            root, revision = str(Path(pages_dir).resolve()), ""
+        else:
+            from search import _pages_signature
 
-        root, revision = _pages_signature(pages_dir)
+            root, revision = _pages_signature(pages_dir)
         glossary = (
             Path(glossary_path) if glossary_path else Path(root).parent / "query_lexicon.yaml"
         )
+    if glossary is None:
+        pairs = _language_pairs(root, "", revision, (), page_paths)
+    else:
         try:
             stat = glossary.stat()
             glossary_revision = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
         except OSError:
             glossary_revision = ()
-        pairs = _language_pairs(root, str(glossary.resolve()), revision, glossary_revision)
+        pairs = _language_pairs(
+            root, str(glossary.resolve()), revision, glossary_revision, page_paths
+        )
     matches: list[tuple[str, str]] = []
+    mixed_query = _contains_cjk(query)
     for source in sorted(pairs, key=len, reverse=True):
-        if not re.search(re.escape(source), query, flags=re.IGNORECASE):
+        match = re.search(_source_pattern(source), query, flags=re.IGNORECASE)
+        if not match:
+            continue
+        if mixed_query and re.fullmatch(r"[A-Z][A-Z0-9]{2,}", match[0]):
             continue
         target = next(
             (
@@ -237,8 +314,11 @@ def cross_language_variants(
 
     replaced = query
     for source, target in selected:
-        replaced = re.sub(re.escape(source), target, replaced, flags=re.IGNORECASE)
-    variants = [re.sub(r"\s+", " ", replaced).strip(), _keyword_variant(query, selected)]
+        replacement = f" {target} " if _contains_cjk(source) and target.isascii() else target
+        replaced = re.sub(_source_pattern(source), lambda _: replacement, replaced, flags=re.I)
+    variants = [re.sub(r"\s+", " ", replaced).strip()]
+    if include_keywords:
+        variants.append(_keyword_variant(query, selected))
     return list(dict.fromkeys(variant for variant in variants if variant and variant != query))[
         :limit
     ]

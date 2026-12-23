@@ -18,6 +18,10 @@ _IDLE_SECONDS = 120
 _SCRIPT = Path(__file__).resolve()
 
 
+class QueryWorkerDisconnectedError(RuntimeError):
+    """The local worker disconnected before replying."""
+
+
 def _socket_path() -> Path | None:
     if os.name != "posix" or not hasattr(socket, "AF_UNIX"):
         return None
@@ -28,7 +32,8 @@ def _socket_path() -> Path | None:
     context = (
         str(get_wiki_dir()), str(Path.cwd()), sys.executable, sys.path,
         get_config(), os.getenv("TZ"),
-        {key: value for key, value in os.environ.items() if key.startswith("LLM_WIKI_")},
+        {key: value for key, value in os.environ.items()
+         if key.startswith("LLM_WIKI_") and key != "LLM_WIKI_CLIENT_KEY"},
     )
     identity.update(json.dumps(context, sort_keys=True, default=str).encode("utf-8"))
     for path in sorted(_SCRIPT.parent.rglob("*.py")):
@@ -60,9 +65,38 @@ def _connect(endpoint: Path, timeout: float) -> socket.socket:
     return client
 
 
-def query_with_cached_index(options: dict, timeout: float) -> dict | None:
+def _start_worker(endpoint: Path, *, warmup: bool = False) -> None:
+    arguments = ["--warm"] if warmup else []
+    # The foreground verifier owns delivery. The index can outlive a dialogue.
+    environment = os.environ.copy()
+    environment.pop("LLM_WIKI_CLIENT_KEY", None)
+    subprocess.Popen(
+        [sys.executable, str(_SCRIPT), str(endpoint), *arguments],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=environment,
+    )
+
+
+def start_query_worker() -> None:
+    """Start the shared local worker while another client is getting ready."""
+    try:
+        endpoint = _socket_path()
+        if endpoint is not None:
+            try:
+                with _connect(endpoint, 0.05):
+                    pass
+            except (FileNotFoundError, ConnectionRefusedError):
+                _start_worker(endpoint, warmup=True)
+    except OSError:
+        pass
+
+
+def query_with_cached_index(
+    options: dict, timeout: float | None, *, startup_window: float = 0.35,
+) -> dict | None:
     """Return None only before sending a query, so fallback never repeats a search."""
-    deadline = monotonic() + timeout
+    deadline = monotonic() + timeout if timeout is not None else None
     try:
         endpoint = _socket_path()
         if endpoint is None:
@@ -70,12 +104,10 @@ def query_with_cached_index(options: dict, timeout: float) -> dict | None:
         try:
             client = _connect(endpoint, 0.05)
         except (FileNotFoundError, ConnectionRefusedError):
-            subprocess.Popen(
-                [sys.executable, str(_SCRIPT), str(endpoint)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            startup_deadline = min(deadline, monotonic() + 0.35)
+            _start_worker(endpoint)
+            startup_deadline = monotonic() + startup_window
+            if deadline is not None:
+                startup_deadline = min(deadline, startup_deadline)
             while True:
                 try:
                     client = _connect(endpoint, 0.05)
@@ -89,25 +121,29 @@ def query_with_cached_index(options: dict, timeout: float) -> dict | None:
 
     with client:
         try:
-            client.settimeout(max(0.001, deadline - monotonic()))
+            client.settimeout(max(0.001, deadline - monotonic()) if deadline is not None else None)
             request = {"options": options, "deadline": deadline}
             client.sendall(json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n")
-            client.settimeout(max(0.001, deadline - monotonic()))
+            client.settimeout(max(0.001, deadline - monotonic()) if deadline is not None else None)
             with client.makefile("rb") as response:
                 line = response.readline()
         except TimeoutError:
             raise
         except OSError as exc:
-            raise RuntimeError("The local Wiki query worker disconnected.") from exc
+            raise QueryWorkerDisconnectedError("The local Wiki query worker disconnected.") from exc
     if not line:
-        raise RuntimeError("The local Wiki query worker stopped before returning a result.")
+        if deadline is not None and monotonic() >= deadline:
+            raise TimeoutError
+        raise QueryWorkerDisconnectedError(
+            "The local Wiki query worker stopped before returning a result."
+        )
     result = json.loads(line)
     if "error" in result:
         raise RuntimeError(result["error"])
     return result
 
 
-def _serve(endpoint: Path) -> None:
+def _serve(endpoint: Path, *, warmup: bool = False) -> None:
     # The lock elects one worker per endpoint and permits recovery from a killed worker.
     import fcntl
 
@@ -119,6 +155,15 @@ def _serve(endpoint: Path) -> None:
             return
         endpoint.unlink(missing_ok=True)
         try:
+            if warmup:
+                # Generic index warmup. No question or answer is evaluated.
+                from config import get_wiki_dir
+                from raw_evidence import _load_records
+                from search import _chinese_tokenizer
+
+                if tokenizer := _chinese_tokenizer():
+                    tokenizer.initialize()
+                _load_records(get_wiki_dir())
             with socket.socket(socket.AF_UNIX) as server:
                 server.bind(str(endpoint))
                 server.listen(4)
@@ -139,8 +184,9 @@ def _serve_query(client: socket.socket) -> None:
     try:
         with client.makefile("rb") as stream:
             request = json.loads(stream.readline())
-        timeout = float(request["deadline"]) - monotonic()
-        if not 0 < timeout < float("inf"):
+        deadline = request["deadline"]
+        timeout = float(deadline) - monotonic() if deadline is not None else 0.0
+        if deadline is not None and not 0 < timeout < float("inf"):
             return
         options = request["options"]
     except (OSError, KeyError, TypeError, ValueError):
@@ -153,7 +199,10 @@ def _serve_query(client: socket.socket) -> None:
         result = query_wiki(**options)
         response = {
             key: result[key]
-            for key in ("answer", "verification", "filed", "file_back_skipped")
+            for key in (
+                "answer", "answer_task", "task_kind", "verification", "direct_answer", "filed",
+                "file_back_skipped",
+            )
             if key in result
         }
     except Exception as exc:
@@ -167,4 +216,4 @@ def _serve_query(client: socket.socket) -> None:
 
 
 if __name__ == "__main__":
-    _serve(Path(sys.argv[1]))
+    _serve(Path(sys.argv[1]), warmup="--warm" in sys.argv[2:])

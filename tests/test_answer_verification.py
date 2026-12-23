@@ -13,6 +13,59 @@ POLICY = "# 客户记录政策\n\n员工禁止导出客户记录。客户记录�
 CITE = " [客户记录政策](/concepts/policy.md)"
 
 
+def test_synthesized_comparison_requires_citations_for_each_supported_part() -> None:
+    from scripts.answer_evidence import missing_cited_parts
+
+    goals = ["Which team owns the telemetry?", "Which office stores the spare keys?"]
+    evidence = {
+        "operations": "The monitoring team owns the telemetry.",
+        "facilities": "The equipment office stores the spare keys.",
+        "secondary": "The equipment office keeps the spare keys in a cabinet.",
+    }
+    first = "The monitoring team owns the telemetry. [Operations](/operations.md)"
+    second = "The equipment office stores the spare keys. [Facilities](/facilities.md)"
+    expected_gap = {goals[1]: ["facilities", "secondary"]}
+    assert missing_cited_parts(first, evidence, goals) == expected_gap
+    assert missing_cited_parts(
+        f"{first}\n[Facilities](/facilities.md)", evidence, goals,
+    ) == expected_gap
+    assert not missing_cited_parts(f"{first}\n{second}", evidence, goals)
+    alternative = "The equipment office keeps the spare keys [Alternative](/secondary.md)"
+    assert not missing_cited_parts(f"{first}\n{alternative}", evidence, goals)
+
+
+def test_numbered_records_are_verified_as_identifiers_not_quantities() -> None:
+    from scripts.answer_evidence import verify
+
+    question = "Compare VT-20 and VT-40."
+    evidence = {"equipment": "VT-20 is approved for wet storage. VT-40 supports cold storage."}
+    answer = (
+        "VT-20 is approved for wet storage and VT-40 supports cold storage. [Spec](/equipment.md)"
+    )
+    assert verify(answer, evidence, question)["status"] == "pass"
+    wrong = verify(answer, {"equipment": evidence["equipment"].replace("VT-20", "VT-40")}, question)
+    assert wrong["unsupported_claims"][0]["missing_identifiers"] == ["vt-20"]
+
+
+def test_named_table_verification_binds_durations_to_the_cited_section():
+    page = {
+        "id": "curriculum",
+        "text": (
+            "## Intro Course\n| Topic | Duration |\n| --- | --- |\n"
+            "| Practice | 35min |\n"
+            "## Advanced Course\n| Topic | Duration |\n| --- | --- |\n"
+            "| Practice | 60min |\n"
+        ),
+    }
+    citation = " [Curriculum](/curriculum.md)"
+    claim = "**Evidence**\n\nIntro Course: Practice duration is 35 minutes." + citation
+    confident = query.verify_answer_evidence(claim, [page])
+    assert confident["status"] == "pass"
+    swapped = query.verify_answer_evidence(claim.replace("35", "60"), [page])
+    assert swapped["status"] == "warning"
+    assert swapped["unverified_values"][0]["evidence_values"] == ["35"]
+
+
 @pytest.fixture
 def policy_wiki(tmp_path, monkeypatch):
     wiki = tmp_path / ".wiki"
@@ -230,6 +283,27 @@ def test_agent_file_back_rejects_evidence_changed_after_retrieval(policy_wiki, m
         assert list((wiki / "pages/concepts").iterdir()) == [policy]
     finally:
         Path(task["answer_task"]).unlink(missing_ok=True)
+
+
+def test_laya_diagnostic_cannot_override_numeric_verification(policy_wiki, monkeypatch):
+    import laya_evidence_review
+
+    wiki, policy = policy_wiki
+    page = {"id": "concepts/policy", "type": "policy", "path": str(policy), "score": 1.0}
+    monkeypatch.setattr(query, "search_wiki", lambda *_args, **_kwargs: [page])
+    model_report = {"status": "ok", "reviewed": [{"label": "supported"}]}
+    monkeypatch.setattr(laya_evidence_review, "review_cited_claims", lambda *_: model_report)
+    result = query.query_wiki("客户记录留存期限是多少天？", mode="agent", multi_hop=False)
+    task = Path(result["answer_task"])
+    try:
+        verdict = query.verify_agent_answer(
+            task, "客户记录留存期限为20天。" + CITE, laya_model_dir=wiki,
+        )
+        assert verdict["verification"]["status"] == "warning"
+        assert verdict["verification"]["unverified_values"]
+        assert verdict["laya_review"] == model_report
+    finally:
+        task.unlink(missing_ok=True)
 
 
 def test_agent_cli_task_allows_only_one_correction(policy_wiki, monkeypatch) -> None:

@@ -252,7 +252,6 @@ document_status: official
         "get_query_config",
         lambda: {"search_streams": "claim", "parallel_search": False},
     )
-    monkeypatch.setattr(query, "get_embeddings_config", lambda: {"enabled": False})
     monkeypatch.setattr(query, "get_reranker_config", lambda: {"enabled": False})
     monkeypatch.setattr(search, "_CLAIM_CACHE_FILE", tmp_path / "claim-index.json")
     monkeypatch.setattr(search, "_cache_marker", None)

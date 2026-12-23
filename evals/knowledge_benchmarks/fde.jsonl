@@ -1,0 +1,8 @@
+{"id":"fde-01","question":"FDE-3 版本线 迭代","facts":["版本线","持续迭代","回流","维护人"],"sources":["ce7c15e126d4957fa4ac6fe3","page-0001"]}
+{"id":"fde-02","question":"FDE 能力模型 锚点库 27 格","facts":["27 格","3 × 9","可观察"],"sources":["ce7c15e126d4957fa4ac6fe3","page-0001"]}
+{"id":"fde-03","question":"客户业务FDE能力分级与评级方案 三版课纲","facts":["任务实施者","场景交付者","复制推广者","钟钟版","吴亮","FDE实战课程大纲","18小时"],"sources":["edf59e092b5eb0bad6837187"]}
+{"id":"fde-04","question":"FDE-2 场景交付包 验收","facts":["场景交付包","测试与抽检","验收记录","复现"],"sources":["5cdd0c8586920b7645879302"]}
+{"id":"fde-05","question":"FDE-2 和 FDE-3 的交付物有什么区别？分别需要怎样的证据？","facts":["FDE-2","FDE-3","场景交付包","迭代与回流包","验收记录","移交说明"],"sources":["5cdd0c8586920b7645879302"]}
+{"id":"fde-06","question":"客户AI三级人才培养与认证规划图的三个等级是什么？","facts":["基础能力","场景融合","集成开发/FDE"],"sources":["fa597a0d696c4d56eb64f6cb"]}
+{"id":"fde-07","question":"What does FDE deliver after rollout, and how is it handed off?","facts":["迭代与回流包","使用数据","维护人","陪伴","移交"],"sources":["5cdd0c8586920b7645879302","fde-enterprise-handbook"]}
+{"id":"fde-08","question":"FDE 迭代与回流包交付后，移交阶梯的步骤和退出条件是什么？","facts":["陪伴运行","影子运行","撤出","无人工干预","事后判断一致"],"sources":["fde-enterprise-handbook","page-0017"]}

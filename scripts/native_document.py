@@ -421,6 +421,17 @@ def _pdf_coverage_gap(
     return ""
 
 
+def pdf_text_with_boundaries(page: Any, text_page: Any) -> str:
+    """Keep native paragraph breaks when the block order agrees with the text layer."""
+    plain = page.get_text("text", sort=True, textpage=text_page).strip()
+    blocks = [
+        block[4].strip() for block in page.get_text("blocks", sort=True, textpage=text_page)
+        if block[6] == 0 and block[4].strip()
+    ]
+    structured = "\n\n".join(blocks)
+    return structured if plain.split() == structured.split() else plain
+
+
 def pdf_sections(
     source: Path, *, coverage_gaps: dict[int, str] | None = None
 ) -> list[tuple[int, str]]:
@@ -432,7 +443,7 @@ def pdf_sections(
     with fitz.open(source) as doc:
         for page in doc:
             text_page = page.get_textpage()
-            text = page.get_text("text", sort=True, textpage=text_page).strip()
+            text = pdf_text_with_boundaries(page, text_page)
             lines = [
                 line["spans"]
                 for block in page.get_text("dict", textpage=text_page)["blocks"]

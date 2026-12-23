@@ -11,6 +11,7 @@ import re
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 SearchFunction = Callable[[str, int], list[dict[str, Any]]]
@@ -19,6 +20,16 @@ ReadFunction = Callable[[str], str]
 MAX_SUBGOALS = 5
 MAX_LINKED_QUERIES_PER_HOP = 3
 DEFAULT_COVERAGE_THRESHOLD = 0.40
+FOLLOWUP_COVERAGE_THRESHOLD = 0.70
+_BRIDGE_NAME = re.compile(
+    r"《([^》]{2,64})》|\[\[([^\]|#]{2,64})\]\]|"
+    r"\b([A-Z][\w’-]+(?: (?:[A-Z][\w’-]+|of|the)){1,4})\b"
+)
+_DEPENDENT_LOOKUP = re.compile(
+    r"(?:\b(?:both|same|shared|respectively)\b|\band (?:then |(?:who|what|when|where|which|how)\b)"
+    r"|\bof\b[^?]{1,100}\bof\b|\bof\b[^?]{1,100}(?:'s|’s)\b|"
+    r"分别|共同|相同|依赖|关联|的[^？。]{1,40}的)", re.I,
+)
 
 _QUESTION_WORDS = (
     "分别说明",
@@ -75,6 +86,17 @@ _STOP_TERMS = {
     "with",
     "from",
 }
+_COVERAGE_FILLERS = {
+    "after", "before", "are", "be", "can", "could", "did", "do", "does", "is", "it",
+    "its", "should", "was", "were", "will", "would", "an", "of", "on", "kind",
+}
+_NUMBERED_IDENTIFIER = re.compile(r"(?<![a-zA-Z0-9])[a-zA-Z][a-zA-Z0-9]+-[0-9]+(?![a-zA-Z0-9])")
+_TECHNICAL_NAME = re.compile(r"\b[a-zA-Z][a-zA-Z0-9]*(?:_[a-zA-Z0-9]+)+\b")
+_ANAPHORIC_SUBJECT = re.compile(r"\b(?:it|its|they|their|this (?:command|option|tool))\b", re.I)
+_TERMINAL_NOUN_PHRASE = re.compile(
+    r"\b(?:at|in|on|under|of|for|with)\s+(?:the|an?)\s+([a-z][\w-]+(?:\s+[a-z][\w-]+){1,3})$",
+    re.I,
+)
 _RELATION_MARKERS = (
     "考查",
     "先修",
@@ -135,18 +157,25 @@ def query_terms(text: str) -> set[str]:
 
 @lru_cache(maxsize=256)
 def _weighted_goal_variants(goal: str) -> tuple[tuple[tuple[str, int], ...], ...]:
-    goal_variants = [goal]
+    # Omit question framing from evidence matching while preserving the
+    # requested field and its subject, condition and technical terms.
+    focus = re.sub(r"(?:分别)?需要(?:怎样的|什么样的|哪些|什么)|(?:分别)?怎样的", " ", goal)
+    goal_variants = [focus]
     try:
         try:
             from query_language import cross_language_variants
         except ImportError:
             from .query_language import cross_language_variants
 
-        goal_variants.extend(cross_language_variants(goal, None))
+        goal_variants.extend(cross_language_variants(focus, None, include_keywords=False))
     except (ImportError, OSError, TypeError, ValueError):
         pass
     return tuple(
-        tuple((_normalize(term), min(len(term), 6)) for term in query_terms(variant))
+        tuple(
+            (_normalize(term), min(len(term), 6))
+            for term in query_terms(variant)
+            if term not in _COVERAGE_FILLERS
+        )
         for variant in goal_variants
     )
 
@@ -154,6 +183,11 @@ def _weighted_goal_variants(goal: str) -> tuple[tuple[tuple[str, int], ...], ...
 def evidence_support_score(goal: str, content: str) -> float:
     """Estimate how completely one document supports a retrieval subgoal."""
     if not content:
+        return 0.0
+    identifiers = {match[0].casefold() for match in _NUMBERED_IDENTIFIER.finditer(goal)}
+    if identifiers and not identifiers.issubset(
+        match[0].casefold() for match in _NUMBERED_IDENTIFIER.finditer(content)
+    ):
         return 0.0
     normalized_content = _normalize(content)
     scores: list[float] = []
@@ -183,15 +217,32 @@ def decompose_query(query: str) -> list[str]:
     original = query.strip()
     if not original:
         return []
+    try:
+        from .query_language import answer_language
+    except ImportError:
+        from query_language import answer_language
+
     candidates = [original]
-    stripped = re.sub(r"[?？。.!！]+$", "", original).strip()
+    _, lookup = answer_language(original)
+    stripped = re.sub(r"[?？。.!！]+$", "", lookup).strip()
     clauses = re.split(
-        r"(?:；|;|，并且|，然后|，同时|,\s*and\s+|\band then\b|以及|并且|然后|同时)",
+        r"(?:；|;|[?？]\s*(?=\S)|，并且|，然后|，同时|,\s*and\s+|\band then\b|"
+        r"\band\s+(?=(?:what|which|who|where|when|why|how|can|does|is|are)\b)|"
+        r"以及|并且|然后)",
         stripped,
         flags=re.IGNORECASE,
     )
     if len(clauses) > 1:
         candidates.extend(clause.strip(" ，,") for clause in clauses if len(clause.strip()) >= 3)
+    elif stripped == original and re.fullmatch(r"[\w\s-]+", stripped):
+        # Keyword-style navigation can name several source topics by placing
+        # their titles side by side. Keep longer CJK phrases as search anchors.
+        phrases = [phrase for phrase in stripped.split()
+                   if len(re.findall(r"[\u4e00-\u9fff]", phrase)) >= 4]
+        if 2 <= len(phrases) <= 3 and not any(
+            word in stripped for word in _QUESTION_WORDS
+        ):
+            candidates.extend(phrases)
 
     comparison = re.search(
         r"(.+?)(?:和|与|及|versus|vs\.?)(.+?)(?:的)?(?:区别|差异|关系|比较|对比)",
@@ -224,6 +275,48 @@ def atomic_subgoals(query: str) -> list[str]:
     """Return answer slots, excluding a redundant compound parent query."""
     decomposed = decompose_query(query)
     return decomposed[1:] if len(decomposed) > 1 else decomposed
+
+
+def focused_source_queries(question: str, goal: str) -> tuple[str, tuple[str, ...]]:
+    """Carry an unambiguous technical antecedent and identify a local noun phrase."""
+    symbols = set(_TECHNICAL_NAME.findall(question))
+    if len(symbols) == 1 and _ANAPHORIC_SUBJECT.search(goal):
+        goal = _ANAPHORIC_SUBJECT.sub(next(iter(symbols)), goal, count=1)
+    phrase = _TERMINAL_NOUN_PHRASE.search(goal)
+    terms = tuple(phrase[1].casefold().split()) if phrase else ()
+    return goal, terms
+
+
+def may_need_linked_evidence(query: str) -> bool:
+    """Recognize a dependency or several requests before certifying coverage."""
+    return len(atomic_subgoals(query)) > 1 or bool(_DEPENDENT_LOOKUP.search(query))
+
+
+def _bridge_followups(
+    question: str, pages: list[dict[str, Any]], read_content: ReadFunction, attempted: set[str],
+) -> list[dict[str, Any]]:
+    """Look up identities introduced by a relevant source sentence."""
+    known = question.casefold()
+    terms = query_terms(question)
+    candidates = []
+    for page in pages[:5]:
+        text = str(page.get("evidence_excerpt") or _page_evidence_text(page, read_content))
+        for line in re.split(r"[。！？\n]|(?<=[.!?])\s+", text[:4000]):
+            overlap = sum(term in line.casefold() for term in terms if len(term) > 2)
+            if not overlap:
+                continue
+            for match in _BRIDGE_NAME.finditer(line):
+                name = next(group for group in match.groups() if group).strip()
+                identity = name.casefold()
+                if identity in known or identity in attempted:
+                    continue
+                candidates.append((overlap, name, str(page.get("id", ""))))
+    frontier: dict[str, dict[str, Any]] = {}
+    for score, name, parent in sorted(candidates, key=lambda item: -item[0]):
+        frontier.setdefault(name.casefold(), {
+            "query": name, "parent": parent, "parent_score": min(0.75, 0.35 + score * 0.08),
+        })
+    return list(frontier.values())[:MAX_LINKED_QUERIES_PER_HOP]
 
 
 def retrieval_evidence_status(
@@ -483,19 +576,6 @@ def coverage_diverse_rank(
         reserved_raw.pop("_base_rank_score", None)
         selected.append(reserved_raw)
         remaining.remove(reserved_raw)
-    strongest_score = max(
-        (
-            float(
-                item.get(
-                    "multi_hop_score",
-                    item.get("rerank_score", item.get("score", 0)),
-                )
-                or 0
-            )
-            for item in remaining
-        ),
-        default=0.0,
-    )
     while remaining and len(selected) < limit:
 
         def utility(item: dict[str, Any]) -> float:
@@ -517,20 +597,6 @@ def coverage_diverse_rank(
             )
 
         winner = max(remaining, key=utility)
-        winner_score = float(
-            winner.get(
-                "multi_hop_score",
-                winner.get("rerank_score", winner.get("score", 0)),
-            )
-            or 0
-        )
-        all_goals_covered = bool(goals) and len(covered) == len(goals)
-        if (
-            len(selected) >= min(limit, 2)
-            and all_goals_covered
-            and (not winner["evidence_goals"] or winner_score < strongest_score * 0.78)
-        ):
-            break
         winner["coverage_gain"] = sorted(set(winner["evidence_goals"]) - covered)
         covered.update(winner["evidence_goals"])
         winner.pop("_base_rank_score", None)
@@ -546,8 +612,11 @@ def run_multi_hop(
     limit: int = 5,
     max_hops: int = 3,
     debug: bool = False,
+    *,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]] | tuple[list[dict[str, Any]], dict[str, Any]]:
     """Search until answer subgoals are covered or no useful frontier remains."""
+    read_content = lru_cache(maxsize=256)(read_content)
     max_hops = max(1, min(int(max_hops), 5))
     goals = atomic_subgoals(query)
     try:
@@ -566,8 +635,20 @@ def run_multi_hop(
     attempted: set[str] = set()
     accumulated: dict[str, dict[str, Any]] = {}
     original_query_key = re.sub(r"\s+", " ", query.strip()).casefold()
+    topic_ids = tuple(dict.fromkeys(
+        re.findall(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]{2,}(?:-[0-9]+)?(?![A-Za-z0-9])", query)
+    ))
     hop_trace: list[dict[str, Any]] = []
     stop_reason = "max_hops_reached"
+    first_hop_missing: set[str] | None = None
+    first_pass: list[str] = []
+    requested = (
+        {goal.casefold(): index for index, goal in enumerate(goals)}
+        if len(goals) > 1 and not query_plan.get("article_numbers")
+        else {}
+    )
+    per_goal: dict[int, tuple[tuple[float, int], str]] = {}
+    dependent = may_need_linked_evidence(query)
 
     for hop in range(1, max_hops + 1):
         hop_pages: list[dict[str, Any]] = []
@@ -577,9 +658,20 @@ def run_multi_hop(
             key = subquery.casefold()
             if key in attempted:
                 continue
+            if hop == 1 and first_hop_missing is not None and key not in first_hop_missing:
+                continue
+            if deadline is not None and attempted and monotonic() >= deadline:
+                stop_reason = "time_budget"
+                break
             attempted.add(key)
-            hop_queries.append(subquery)
-            batch = search(subquery, max(limit, 5))
+            search_query = subquery
+            if (
+                deadline is not None and hop == 1 and key != original_query_key
+                and topic_ids and not any(topic.casefold() in key for topic in topic_ids)
+            ):
+                search_query = " ".join((*topic_ids, subquery))
+            hop_queries.append(search_query)
+            batch = search(search_query, max(limit, 5))
             # Use final single-hop relevance, not the pre-rerank fusion score.
             raw_scores = [
                 float(item.get("rerank_score", item.get("score", 0)) or 0) for item in batch
@@ -604,7 +696,7 @@ def run_multi_hop(
                 item["multi_hop_score"] = round(combined, 4)
                 item["retrieval_hop"] = hop
                 item["retrieval_path_score"] = round(path_score, 4)
-                item["retrieval_queries"] = [subquery]
+                item["retrieval_queries"] = [search_query]
                 item["retrieval_parent"] = str(frontier_item.get("parent", ""))
                 item["evidence_goal_scores"] = goal_scores
                 item["evidence_goals"] = [
@@ -613,6 +705,19 @@ def run_multi_hop(
                     if score >= DEFAULT_COVERAGE_THRESHOLD
                 ]
                 identity = str(item.get("path") or item.get("id"))
+                if hop == 1 and key == original_query_key:
+                    first_pass.append(identity)
+                if key in requested:
+                    slot = requested[key]
+                    quote = item.get("evidence_excerpt")
+                    witnessed = (
+                        evidence_support_score(goals[slot], quote) if quote else goal_scores[slot]
+                    )
+                    grade = (witnessed, -rank)
+                    previous = per_goal.get(slot)
+                    if (witnessed >= DEFAULT_COVERAGE_THRESHOLD
+                            and (previous is None or grade > previous[0])):
+                        per_goal[slot] = grade, identity
                 existing = accumulated.get(identity)
                 if existing is None:
                     accumulated[identity] = item
@@ -628,6 +733,17 @@ def run_multi_hop(
                     for evidence_query in item["retrieval_queries"]:
                         if evidence_query not in existing["retrieval_queries"]:
                             existing["retrieval_queries"].append(evidence_query)
+            if deadline is not None and len(frontier) > 1 and accumulated:
+                selected = coverage_diverse_rank(
+                    query, list(accumulated.values()), read_content, limit
+                )
+                current = retrieval_evidence_status(
+                    query, selected, read_content, threshold=FOLLOWUP_COVERAGE_THRESHOLD
+                )
+                if hop == 1:
+                    first_hop_missing = {goal.casefold() for goal in current["missing_subgoals"]}
+                if current["status"] == "complete" and not dependent:
+                    break
 
         evidence = retrieval_evidence_status(query, list(accumulated.values()), read_content)
         hop_trace.append(
@@ -639,8 +755,10 @@ def run_multi_hop(
                 "missing_subgoals": evidence["missing_subgoals"],
             }
         )
-        if evidence["status"] == "complete":
+        if evidence["status"] == "complete" and not dependent:
             stop_reason = "evidence_complete"
+            break
+        if stop_reason == "time_budget":
             break
         if not hop_pages:
             stop_reason = "no_new_pages"
@@ -664,6 +782,11 @@ def run_multi_hop(
             }
             for item in followups
         ]
+        if dependent and len(frontier) < MAX_LINKED_QUERIES_PER_HOP:
+            extra = _bridge_followups(query, hop_pages, read_content, attempted | {
+                item["query"].casefold() for item in frontier
+            })
+            frontier.extend(extra[:MAX_LINKED_QUERIES_PER_HOP - len(frontier)])
         if not frontier:
             stop_reason = "no_relevant_frontier"
             break
@@ -677,6 +800,18 @@ def run_multi_hop(
         reverse=True,
     )
     ranked = coverage_diverse_rank(query, candidates, read_content, limit)
+    if dependent and first_pass:
+        # A focused lookup for an explicit subquestion owns a place before
+        # redundant high ranks from the combined search.
+        retained = [
+            first_pass[0],
+            *(per_goal[slot][1] for slot in sorted(per_goal)),
+        ] if per_goal else first_pass[:max(2, limit // 2)]
+        unique = {
+            str(row.get("path") or row.get("id")): row
+            for row in [*(accumulated[key] for key in retained), *ranked]
+        }
+        ranked = list(unique.values())[:limit]
     final_evidence = retrieval_evidence_status(query, ranked, read_content)
     trace = {
         "strategy": "multi_hop",

@@ -237,6 +237,19 @@ def publish_changes(
         changes = prepare()
         if not changes:
             return
+        cache_updater = None
+        previous_catalog = None
+        if (root / "graph" / ".retrieval.sqlite3").is_file():
+            try:
+                if __package__:
+                    from .retrieval_index import catalog_revision, update_published
+                else:
+                    from retrieval_index import catalog_revision, update_published
+
+                previous_catalog = catalog_revision(root)
+                cache_updater = update_published
+            except (ImportError, OSError):
+                pass
         journal_path = _journal(root)
         journal_path.parent.mkdir(parents=True, exist_ok=True)
         # Keep backups available if the process dies or recovery fails.
@@ -264,6 +277,8 @@ def publish_changes(
                 _recover(root)
                 raise
             journal_path.unlink()
+            if cache_updater is not None:
+                cache_updater(root, changes, previous_catalog=previous_catalog)
         finally:
             if not journal_path.exists():
                 shutil.rmtree(backup_dir, ignore_errors=True)

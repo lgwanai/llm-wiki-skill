@@ -31,9 +31,11 @@ _NUMBER = re.compile(
     r"(?<![a-z0-9.,])(?P<value>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
     r"(?!\d|[.,]\d)"
     r"(?:[ \t]*(?P<unit>[%％]|天|日|周|个月|月|年|小时|分钟|秒|"
-    r"days?\b|weeks?\b|months?\b|years?\b|hours?\b|minutes?\b|seconds?\b))?",
+    r"days?\b|weeks?\b|months?\b|years?\b|hours?\b|minutes?\b|seconds?\b|"
+    r"hrs?\b|mins?\b|secs?\b))?",
     re.IGNORECASE,
 )
+_NUMBERED_IDENTIFIER = re.compile(r"(?<![a-zA-Z0-9])[a-zA-Z][a-zA-Z0-9]+-[0-9]+(?![a-zA-Z0-9])")
 _UNITS = {
     "天": "day",
     "日": "day",
@@ -44,6 +46,12 @@ _UNITS = {
     "小时": "hour",
     "分钟": "minute",
     "秒": "second",
+    "hr": "hour",
+    "hrs": "hour",
+    "min": "minute",
+    "mins": "minute",
+    "sec": "second",
+    "secs": "second",
 }
 _CLAUSE_BOUNDARY = re.compile(r"(?<=[。！？；;])\s*|(?<=[.!?])\s+|(?<!\d),|,(?!\d)")
 _ANSWER_DATE = re.compile(
@@ -210,6 +218,29 @@ def _clauses(text: str) -> list[str]:
     return [part.strip() for part in _CLAUSE_BOUNDARY.split(text) if part.strip()]
 
 
+def _named_table_evidence(statement: str, source: str) -> str:
+    """Bind a claim introduced by a table section's title to that section."""
+    prefix = re.split(r"[:：。!?！？]", statement, maxsplit=1)
+    if len(prefix) != 2:
+        return source
+    label = re.sub(r"[\W_]", "", prefix[0].casefold())
+    if len(label) < 3:
+        return source
+    headings = list(re.finditer(r"(?m)^##[ \t]+(.+)$", source))
+    matches = [
+        index for index, heading in enumerate(headings)
+        if re.sub(r"[\W_]", "", _plain(heading[1]).casefold()) == label
+    ]
+    if len(matches) != 1:
+        return source
+    index = matches[0]
+    heading = headings[index]
+    end = headings[index + 1].start() if index + 1 < len(headings) else len(source)
+    if not source[heading.end():end].lstrip().startswith("|"):
+        return source
+    return source[heading.start():end]
+
+
 def _claim_lines(answer: str, *, preserve_identifiers: bool = False) -> list[tuple[str, set[str]]]:
     rows = []
     table_header = ""
@@ -226,7 +257,9 @@ def _claim_lines(answer: str, *, preserve_identifiers: bool = False) -> list[tup
         if not text or not re.search(r"\w", text):
             continue
         if re.fullmatch(
-            r"(?:answer|sources|citations|related|references|答案|来源|引用|相关)", text, re.I
+            r"(?:answer|sources|citations|related|references|deliverables|evidence|"
+            r"acceptance criteria|答案|来源|引用|相关|交付清单|验收材料|验收标准|"
+            r"证据要求|证据材料)", text, re.I,
         ):
             continue
         if line.startswith("#") and not (_NUMBER.search(text) or _MODALITY.search(text)):
@@ -250,9 +283,53 @@ def _claim_lines(answer: str, *, preserve_identifiers: bool = False) -> list[tup
     return rows
 
 
+def missing_cited_parts(
+    answer: str, evidence: dict[str, str], goals: list[str],
+) -> dict[str, list[str]]:
+    """Find independently requested parts with source coverage but no cited answer."""
+    from query_multihop import evidence_support_score
+
+    if len(goals) < 2:
+        return {}
+    rows = _claim_lines(answer, preserve_identifiers=True)
+    missing = {}
+    for goal in goals:
+        scores = {key: evidence_support_score(goal, source) for key, source in evidence.items()}
+        # Source scores decide whether to request a missing part and suggest
+        # where to look. They never prescribe which valid original to cite.
+        candidates = sorted((key for key, score in scores.items() if score >= 0.40),
+                            key=scores.__getitem__, reverse=True)
+        cited_claims = [claim for claim, ids in rows if ids.intersection(evidence)]
+        identifiers = {match[0].casefold() for match in _NUMBERED_IDENTIFIER.finditer(goal)}
+        targets = [goal]
+        if len(identifiers) > 1:
+            # A comparison may put the facts about each record on separate
+            # cited lines. Check each identifier without requiring repetition.
+            targets = [
+                _NUMBERED_IDENTIFIER.sub(
+                    lambda match: match[0] if match[0].casefold() == identifier else " ", goal,
+                )
+                for identifier in sorted(identifiers)
+            ]
+        covered = all(any(evidence_support_score(target, claim) >= 0.28
+                          for claim in cited_claims) for target in targets)
+        if candidates and not covered:
+            missing[goal] = candidates
+    return missing
+
+
 def _number_value(match: re.Match[str]) -> tuple[Decimal, str]:
     unit = (match["unit"] or "").casefold()
     return Decimal(match["value"].replace(",", "")), _UNITS.get(unit, unit.rstrip("s"))
+
+
+def _quantity_matches(text: str, identifiers: set[str]) -> list[re.Match[str]]:
+    if not identifiers:
+        return list(_NUMBER.finditer(text))
+    names = [match.span() for match in _NUMBERED_IDENTIFIER.finditer(text)
+             if match[0].casefold() in identifiers]
+    return [match for match in _NUMBER.finditer(text)
+            if not any(start <= match.start() < end for start, end in names)]
 
 
 def _closest(text: str, candidates: list[str], question: str) -> list[str]:
@@ -286,7 +363,8 @@ def _label_overlap(left: list[str], right: list[str]) -> int:
 def _comparable_numbers(
     text: str, numbers: list[re.Match[str]], chunks: list[str], question: str
 ) -> list[set[tuple[Decimal, str]]]:
-    candidates = {chunk: list(_NUMBER.finditer(chunk)) for chunk in chunks}
+    identifiers = {match[0].casefold() for match in _NUMBERED_IDENTIFIER.finditer(question)}
+    candidates = {chunk: _quantity_matches(chunk, identifiers) for chunk in chunks}
     candidates = {chunk: matches for chunk, matches in candidates.items() if matches}
     lexical = _closest(text, list(candidates), question)
     fallback = {_number_value(match) for chunk in lexical for match in candidates[chunk]}
@@ -440,6 +518,7 @@ def verify(
     *,
     temporal: dict[str, Any] | None = None,
     code_dispatch: dict[str, dict] | None = None,
+    literal_source: tuple[str, str | tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
     """Check each cited statement against the selected local evidence."""
     statements = _claim_lines(answer)
@@ -452,6 +531,24 @@ def verify(
     polarity_conflicts = []
     temporal_conflicts = []
     missing_citations = []
+    requested_identifiers = {
+        match[0].casefold() for match in _NUMBERED_IDENTIFIER.finditer(question)
+    }
+    verified_literal = False
+    if literal_source and not temporal and not code_dispatch:
+        source_id, literal = literal_source
+        expected_source_text = evidence.get(source_id, "")
+        parts = (literal,) if isinstance(literal, str) else literal
+        # A verbatim value from a uniquely selected field has no numerical
+        # inference to resolve. The entire quotation and its sole citation
+        # must match the original evidence before this narrower check applies.
+        verified_literal = (
+            bool(parts) and cited == {source_id}
+            and all(part and part in expected_source_text for part in parts)
+            and _CITATION.sub("", answer_body(answer)).strip() == "、".join(parts)
+        )
+    if literal_source is not None and not verified_literal:
+        unsupported_claims.append({"reason": "literal_source_mismatch"})
 
     for text, ids in statements:
         claim = text[:240]
@@ -470,17 +567,33 @@ def verify(
                     }
                 )
                 continue
+        sources = [evidence[identifier] for identifier in sorted(ids & evidence.keys())]
+        number_source = ""
+        if len(sources) == 1 and not temporal and not code_dispatch:
+            selected = _named_table_evidence(text, sources[0])
+            if selected != sources[0]:
+                number_source = selected
         chunks = [
             clause
-            for identifier in sorted(ids & evidence.keys())
-            for line in evidence[identifier].splitlines()
+            for source in sources
+            for line in source.splitlines()
             for clause in _clauses(_plain(line))
             if clause
         ]
+        number_chunks = chunks if not number_source else [
+            clause for line in number_source.splitlines() for clause in _clauses(_plain(line))
+        ]
+        if requested_identifiers:
+            named_in_claim = {match[0].casefold() for match in _NUMBERED_IDENTIFIER.finditer(text)}
+            named_in_sources = {match[0].casefold() for source in sources
+                                for match in _NUMBERED_IDENTIFIER.finditer(source)}
+            if missing_names := (named_in_claim & requested_identifiers) - named_in_sources:
+                unsupported_claims.append({"claim": claim, "citation_ids": sorted(ids),
+                                           "missing_identifiers": sorted(missing_names)})
         for clause in _clauses(text):
-            numbers = list(_NUMBER.finditer(clause))
-            if numbers:
-                comparisons = _comparable_numbers(clause, numbers, chunks, question)
+            numbers = _quantity_matches(clause, requested_identifiers)
+            if numbers and not verified_literal:
+                comparisons = _comparable_numbers(clause, numbers, number_chunks, question)
                 for match, supported in zip(numbers, comparisons, strict=True):
                     value, unit = _number_value(match)
                     comparable = {v for v, u in supported if not unit or u == unit}

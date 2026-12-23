@@ -2,9 +2,90 @@
 
 import json
 import os
+import shutil
 from pathlib import Path
 
+import pytest
 import search
+
+
+@pytest.mark.skipif(not shutil.which("rg"), reason="requires optional ripgrep executable")
+def test_native_shortlist_preserves_exact_ranking_and_skips_irrelevant_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pages = tmp_path / ".wiki" / "pages"
+    pages.mkdir(parents=True)
+    for index in range(68):
+        (pages / f"shared-{index}.md").write_text("# 其他页面\n操作交付与移交", encoding="utf-8")
+        (pages / f"irrelevant-{index}.md").write_text("# 无关内容", encoding="utf-8")
+    target = pages / "target.md"
+    target.write_text("# 交付与移交\n交付范围和移交说明", encoding="utf-8")
+    original = search._candidate_text
+    scanned = []
+
+    def record_scan(path: str, revision: str) -> tuple[str, str, str, bool]:
+        scanned.append(Path(path).name)
+        return original(path, revision)
+
+    monkeypatch.setattr(search, "_candidate_text", record_scan)
+    options = {"include_visuals": False, "allows_path": lambda _: True}
+    native = search.focus_page_search(pages, ["交付 移交"], 5, **options)
+    assert len(scanned) == 69
+    assert native.paths[0] == str(target.resolve())
+
+    monkeypatch.setattr(search, "_literal_matches", lambda *args: None)
+    portable = search.focus_page_search(pages, ["交付 移交"], 5, **options)
+    assert native.paths == portable.paths
+
+
+def test_retrieval_cache_tracks_publication_and_rejects_stale_evidence(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from scripts import raw_evidence, retrieval_index
+    from scripts.source_versions import publish_changes
+
+    wiki = tmp_path.resolve() / ".wiki"
+    relative = "pages/milestone.md"
+    page = wiki / relative
+    publish_changes(wiki, lambda: {relative: "# 冰川交付\n使用青鹭记录。\n".encode()})
+    raw_evidence.persist_raw_evidence("# 交付手册\n原定位已经发布。", "交付手册.md", wiki)
+    revisions = raw_evidence.evidence_revisions(wiki)
+    try:
+        retrieval_index.rebuild(wiki, {str(page): retrieval_index.page_revision(page)}, revisions)
+    except sqlite3.OperationalError as error:
+        if "no such module: fts5" in str(error):
+            pytest.skip("SQLite was built without FTS5")
+        raise
+
+    def matches(term: str) -> set[str]:
+        current = {str(page): retrieval_index.page_revision(page)} if page.is_file() else {}
+        return retrieval_index.candidate_paths(wiki, current, [term], 10) or set()
+
+    assert matches("青鹭") == {str(page)}
+    prior = retrieval_index.raw_candidates(wiki, ["原定位已经发布"])
+    assert prior and prior[0]["title"] == "交付手册"
+    first_projection = retrieval_index.read_evidence_projections(wiki, revisions)
+    assert "原定位已经发布" in first_projection[revisions[0][0]][0][0]["text"]
+
+    publish_changes(wiki, lambda: {relative: "# 冰川交付\n使用白鹭记录。\n".encode()})
+    assert matches("白鹭") == {str(page)}
+    assert matches("青鹭") == set()
+
+    raw_evidence.persist_raw_evidence("# 交付手册\n改为新定位。", "交付手册.md", wiki)
+    updated = raw_evidence.evidence_revisions(wiki)
+    assert not retrieval_index.read_evidence_projections(wiki, revisions)
+    current_projection = retrieval_index.read_evidence_projections(wiki, updated)
+    assert "改为新定位" in current_projection[updated[0][0]][0][0]["text"]
+    replacement = retrieval_index.raw_candidates(wiki, ["改为新定位"])
+    assert replacement and replacement[0]["locator"] != prior[0]["locator"]
+    assert prior[0]["locator"] not in {
+        hit["locator"] for hit in retrieval_index.raw_candidates(wiki, ["原定位已经发布"])
+    }
+
+    publish_changes(wiki, lambda: {relative: None})
+    assert matches("白鹭") == set()
 
 
 def test_normalize_date_handles_formats_and_rejects_invalid():
@@ -22,6 +103,51 @@ def test_normalize_date_handles_formats_and_rejects_invalid():
     assert search._normalize_date("") == ""
     assert search._normalize_date(None) == ""
     assert search._normalize_date("not a date") == ""
+
+
+def test_graph_indexes_follow_entity_and_edge_revisions(tmp_path: Path) -> None:
+    graph = tmp_path / "graph"
+    graph.mkdir()
+    entities = graph / "entities.json"
+    edges = graph / "edges.json"
+    entities.write_text(
+        json.dumps({"a": {"name": "Hello", "aliases": ["nightblue"]}, "b": {"name": "Second"}})
+    )
+    edges.write_text(json.dumps({"edges": [{"source": "a", "target": "b", "type": "related_to"}]}))
+    assert search.graph_search("nightblue", str(graph))[0]["connected"][0]["entity"] == "b"
+
+    entities.write_text(json.dumps({"a": {"name": "Hello", "aliases": ["redstone"]}}))
+    edges.write_text('{"edges":[]}')
+    assert not search.graph_search("nightblue", str(graph))
+    assert not search.graph_search("redstone", str(graph))[0]["connected"]
+
+
+def test_focused_claims_reuse_parsed_fields_across_queries(tmp_path: Path, monkeypatch) -> None:
+    pages = tmp_path / ".wiki" / "pages"
+    pages.mkdir(parents=True)
+    page = pages / "policy.md"
+    page.write_text(
+        "---\ntitle: Refund threshold\nclaims:\n"
+        "- {subject: refund, predicate: threshold, value: 18 hours}\n"
+        "---\n# Refund policy\n", encoding="utf-8",
+    )
+    parse = search._parsed_claims
+    reads = []
+
+    def counted(
+        path: Path, root: Path, parts: tuple[dict, str],
+    ) -> list[tuple[dict, dict[str, str]]]:
+        reads.append(path)
+        return parse(path, root, parts)
+
+    monkeypatch.setattr(search, "_parsed_claims", counted)
+    for q in ("refund threshold", "refund hours"):
+        focus = search.focus_page_search(
+            pages, [q], 5, include_visuals=False, allows_path=lambda _: True
+        )
+        hits = search.claim_search(q, str(pages), focus=focus)
+        assert hits[0]["matched_claim"]["value"] == "18 hours"
+    assert reads == [page.resolve()]
 
 
 class TestBM25Search:
@@ -337,6 +463,46 @@ tags:
         first.unlink()
         assert not search.bm25_search("alpha", str(pages))
         assert reads == [second]
+
+    def test_claim_and_metadata_indexes_refresh_only_edited_pages(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pages = tmp_path / ".wiki" / "pages"
+        pages.mkdir(parents=True)
+        unchanged, edited, deleted = (pages / f"{name}.md" for name in ("keep", "edit", "delete"))
+
+        def write_page(page: Path, term: str) -> None:
+            page.write_text(
+                f"---\ntitle: {term}\nclaims:\n"
+                f"  - {{subject: {term}, predicate: color, value: indigo}}\n"
+                f"---\n# {term}\n",
+                encoding="utf-8",
+            )
+
+        write_page(unchanged, "alpha")
+        write_page(edited, "bravo")
+        write_page(deleted, "charlie")
+        for lookup in (search.claim_search, search.metadata_search):
+            assert lookup("bravo", str(pages))[0]["file"] == "edit"
+        search._load_claim_index.cache_clear()
+        search._cached_metadata_index.cache_clear()
+
+        reads = []
+        original = search._read_page_parts
+
+        def record_read(path: str) -> tuple[dict, str]:
+            reads.append(Path(path))
+            return original(path)
+
+        monkeypatch.setattr(search, "_read_page_parts", record_read)
+        write_page(edited, "quasar")
+        deleted.unlink()
+        for lookup in (search.claim_search, search.metadata_search):
+            assert lookup("quasar", str(pages))[0]["file"] == "edit"
+            assert lookup("alpha", str(pages))[0]["file"] == "keep"
+            assert not lookup("bravo", str(pages))
+            assert not lookup("charlie", str(pages))
+        assert reads == [edited, edited]
 
     def test_search_doctor_reports_metadata_items(self, tmp_path, monkeypatch):
         wiki = tmp_path / ".wiki"

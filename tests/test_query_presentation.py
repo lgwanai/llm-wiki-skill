@@ -56,6 +56,143 @@ def test_query_times_out_while_waiting_for_publication_lock(tmp_path: Path) -> N
     assert "Local Wiki retrieval stopped after 0.5s" in result.stderr
 
 
+def test_agent_query_uses_only_the_explicit_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(query, "WIKI_DIR", tmp_path)
+    monkeypatch.setattr(query, "_CLI_STARTED", 100.0)
+    monkeypatch.setattr(query, "monotonic", lambda: 100.5)
+    argv = ["query.py", "--require-wiki", "--mode", "agent", "--timeout", "90", "--", "FDE"]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    def run(command: list[str], *, timeout: float) -> subprocess.CompletedProcess:
+        assert timeout == 89.5
+        assert command[command.index("--_retrieval-deadline") + 1] == "188.75"
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(SystemExit) as error:
+        query.main()
+    assert error.value.code == 0
+
+
+def test_large_agent_query_uses_current_pages_without_rebuilding_full_indexes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wiki_dir = tmp_path / ".wiki"
+    pages = wiki_dir / "pages"
+    pages.mkdir(parents=True)
+    for index in range(500):
+        (pages / f"background-{index}.md").write_text("# Other reference", encoding="utf-8")
+    target = pages / "handbook.md"
+    monkeypatch.setattr(query, "WIKI_DIR", wiki_dir)
+    monkeypatch.setattr(query, "PAGES_DIR", pages)
+    monkeypatch.setenv("LLM_WIKI_SEARCH_STREAMS", "claim,metadata,bm25,visual")
+
+    def write_target(value: str) -> None:
+        target.write_text(
+            f"---\ntitle: Nightblue\nclaims:\n"
+            f"- {{subject: nightblue, predicate: limit, value: {value}}}\n"
+            f"---\n# Nightblue\nThe limit is {value}.\n",
+            encoding="utf-8",
+        )
+
+    write_target("15")
+    result, trace = query.search_wiki("nightblue limit", debug=True, interactive=True)
+    assert result[0]["path"] == str(target.resolve())
+    assert trace["streams"]["claim"][0]["matched_claim"]["value"] == "15"
+    assert trace["page_candidates"] == 1
+    assert not list((wiki_dir / "graph").glob(".*index.json"))
+
+    write_target("200")
+    result, trace = query.search_wiki("nightblue limit", debug=True, interactive=True)
+    assert result[0]["path"] == str(target.resolve())
+    assert trace["streams"]["claim"][0]["matched_claim"]["value"] == "200"
+
+    target.unlink()
+    assert not query.search_wiki("nightblue limit", interactive=True)
+
+
+def test_named_workbook_returns_a_verified_value_and_skips_other_streams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.raw_evidence import persist_raw_evidence
+
+    wiki_dir = tmp_path / ".wiki"
+    persist_raw_evidence(
+        "## 入门课纲\n| 课程时长：1天，共4小时 |\n"
+        "\n## FDE课纲 吴亮\n| 3天，共18小时；讲解与示范5小时50分钟 |\n",
+        "人才方案.xlsx", wiki_dir,
+    )
+    monkeypatch.setattr(query, "WIKI_DIR", wiki_dir)
+    monkeypatch.setattr(query, "PAGES_DIR", wiki_dir / "pages")
+    monkeypatch.setattr(query, "get_project_root", lambda: tmp_path)
+    monkeypatch.setenv("LLM_WIKI_SEARCH_STREAMS", "raw,bm25,claim")
+    question = "人才方案中吴亮版 FDE 课纲的课时是多少？"
+    result, trace = query.search_wiki(question, interactive=True, debug=True)
+    assert trace["source_route"] == "named_evidence"
+    assert len(result) == 1 and result[0]["source_name"] == "人才方案.xlsx"
+
+    answer = query.query_wiki(question, mode="agent", retrieval_deadline=monotonic() + 8)
+    assert answer["direct_answer"] is True
+    assert answer["verification"]["status"] == "pass"
+    assert "3天，共18小时" in answer["answer"]
+    assert "4小时" not in answer["answer"]
+    altered = query.verify_answer_evidence(
+        answer["answer"].replace("18小时", "19小时"), result, question,
+        literal_source=(result[0]["id"], result[0]["source_field_value"]),
+    )
+    assert altered["status"] == "warning"
+    assert {"reason": "literal_source_mismatch"} in altered["unsupported_claims"]
+
+
+def test_named_source_returns_complete_verified_level_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.raw_evidence import persist_raw_evidence, search_named_source
+
+    wiki_dir = tmp_path / ".wiki"
+    labels = ("AI一级认证 · 基础能力", "AI二级认证 · 场景融合", "AI三级认证 · 集成开发")
+    persist_raw_evidence(
+        "\n\n".join(f"## {label}" for label in labels), "人才培养规划.md", wiki_dir,
+    )
+    monkeypatch.setattr(query, "WIKI_DIR", wiki_dir)
+    monkeypatch.setattr(query, "PAGES_DIR", wiki_dir / "pages")
+    monkeypatch.setattr(query, "get_project_root", lambda: tmp_path)
+    question = "人才培养规划图的三个等级是什么？"
+    result = query.query_wiki(question, mode="agent", retrieval_deadline=monotonic() + 8)
+    assert result["direct_answer"] and result["verification"]["status"] == "pass"
+    assert result["answer"].startswith("、".join(labels))
+    assert "[人才培养规划]" in result["answer"]
+
+    different_count = "人才培养规划图的两个等级是什么？"
+    matches = search_named_source(different_count, wiki_dir, query.plan_query(different_count), 5)
+    assert not any(item.get("source_field_value") for item in matches)
+
+
+def test_multihop_searches_missing_evidence_with_time_left(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = 0.0
+    attempted = []
+    content = {"first.md": "上线需要保留记录", "second.md": "移交向维护人提供说明"}
+    monkeypatch.setattr(query_multihop, "monotonic", lambda: clock)
+
+    def lookup(subquery: str, limit: int) -> list[dict]:
+        nonlocal clock
+        attempted.append(subquery)
+        if len(attempted) == 1:
+            clock += 1.5
+            return [{"path": "first.md", "id": "first"}]
+        clock += 0.1
+        return [{"path": "second.md", "id": "second"}] if subquery == "移交" else []
+
+    pages, trace = query_multihop.run_multi_hop(
+        "上线和移交有什么区别？", lookup, content.__getitem__, deadline=2.0, debug=True
+    )
+    assert attempted == ["上线和移交有什么区别？", "移交"]
+    assert {page["id"] for page in pages} == {"first", "second"}
+    assert trace["evidence"]["status"] == "complete"
+
+
 @pytest.mark.skipif(os.name != "posix" or not hasattr(socket, "AF_UNIX"), reason="Unix socket")
 def test_reused_query_worker_sees_published_page_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -89,6 +226,13 @@ def test_reused_query_worker_sees_published_page_changes(
                 {"query": "updatedword", "synthesis": False}, timeout=5,
             )
             assert second and "example.md" in second["answer"] and "updatedword" in second["answer"]
+            handoff = query_cache.query_with_cached_index(
+                {"query": "updatedword", "mode": "agent"}, timeout=5,
+            )
+            assert handoff and "answer_task" in handoff
+            answer_task = Path(handoff["answer_task"])
+            assert answer_task.is_file()
+            answer_task.unlink()
             assert worker.poll() is None
         finally:
             if worker.poll() is None:
@@ -147,12 +291,73 @@ def test_agent_install_lookup_returns_targeted_evidence_in_one_result(
     assert answer.count("--verify-agent-answer") == 1
     assert "Setup.command" in answer and "Setup.cmd" in answer and "chrome://extensions" in answer
     assert "从文档开头截取的内容" not in answer
-    assert "After a pass, reply immediately" in answer
+    assert "After a pass, copy the marked final reply" in answer
     link = "[工具手册](./.wiki/handbook.md)"
     assert link in answer
-    draft = f"Mac 双击 `Setup.command`，Windows 双击 `Setup.cmd`。{link}"
+    assert "[[cite-1]]" in answer
+    claim = "Mac 双击 `Setup.command`，Windows 双击 `Setup.cmd`。"
+    unknown = query.verify_agent_answer(result["answer_task"], f"{claim} [[cite-2]]")
+    assert unknown["verification"]["unsupported_citations"] == ["cite-2"]
+    draft = f"{claim} [[cite-1]]"
     verified = query.verify_agent_answer(result["answer_task"], draft)
     assert verified["verification"]["status"] == "pass"
+    assert verified["answer"] == f"{claim} {link}"
+
+
+def test_workbook_context_surfaces_the_matching_sheet(tmp_path: Path) -> None:
+    path = tmp_path / "curriculum.md"
+    path.write_text(
+        "## 入门教程\n| 章节 | 课时 |\n| --- | --- |\n"
+        + "| 通用课程 | 30分钟 |\n" * 220
+        + "\n## 高级交付课纲\n| 课程 | 课时 |\n| --- | --- |\n| 实战 | 共18小时 |\n",
+        encoding="utf-8",
+    )
+    page = {
+        "type": "source_evidence",
+        "path": str(path),
+        "source_name": "课程.xlsx",
+        "locator": "Document",
+        "evidence_excerpt": "## 入门教程\n| 通用课程 | 30分钟 |",
+        "tables": [path.read_text(encoding="utf-8")],
+    }
+    context = query._format_page_context(page, 1, "高级交付课纲的课时是多少？")
+    assert "| 实战 | 共18小时 |" in context
+    assert "Structured table evidence" not in context
+
+
+def test_compact_context_keeps_table_header_and_relevant_row() -> None:
+    rows = "| 模块 | 交付物 |\n| --- | --- |\n" + "| 普通流程 | 一般说明 |\n" * 700
+    rows += "| 计费校验例外 | 退款须保留审批编号 |"
+    page = {
+        "id": "evidence/checkout",
+        "type": "source_evidence",
+        "source_name": "交付记录.md",
+        "locator": "第 4 页",
+        "evidence_excerpt": "# 验收记录\n" + rows,
+        "tables": [rows],
+    }
+    context = query._format_page_context(
+        page, 1, "计费校验例外交什么？", compact_terms={"计费", "例外"}
+    )
+    assert "Original source**: 交付记录.md" in context and "第 4 页" in context
+    assert "| 模块 | 交付物 |\n| --- | --- |\n| 计费校验例外 | 退款须保留审批编号 |" in context
+    assert context.count("| 模块 | 交付物 |") == 1
+    assert len(context.encode()) < 6000
+
+
+def test_compact_excerpt_keeps_both_sides_of_numbered_comparison() -> None:
+    from scripts.query_display import compact_evidence_excerpt
+
+    text = (
+        "# 术语\n\n"
+        + "| FDE-2 | 交付的技能解释和说明 |\n" * 120
+        + "\n# 等级对照\n\n| 等级 | 交付物 |\n| --- | --- |\n"
+        + "| FDE-2 | 场景交付包：验收后可移交。 |\n"
+        + "| FDE-3 | 迭代与回流包：记录版本和维护人。 |"
+    )
+    output = compact_evidence_excerpt(text, {"fde-2", "fde-3", "交付", "交付物"}, 340)
+    assert "| 等级 | 交付物 |" in output
+    assert "场景交付包" in output and "迭代与回流包" in output
 
 
 def test_table_separator_never_becomes_snippet(tmp_path: Path) -> None:

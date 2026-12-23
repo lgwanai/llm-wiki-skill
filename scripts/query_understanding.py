@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from typing import Any
 
 try:
@@ -58,8 +59,15 @@ _INTENT_MARKERS = {
         "sum",
         "average",
     ),
-    "ledger_filter": ("表", "台账", "预算", "金额", "字段", "行", "row", "table", "ledger", "sql"),
 }
+_LEDGER_FILTER = re.compile(
+    r"台账|(?:筛选|列出|查询|查找).{0,24}(?:记录|清单|表格|预算|金额|字段)"
+    r"|(?:预算|金额).{0,12}(?:超过|不少于|不超过|大于|小于|至少|至多|[<>]=?)"
+    r"|\bledger\b|\b(?:list|show|find|filter|select|which)\b.{0,30}"
+    r"\b(?:records?|rows?)\b",
+    re.I,
+)
+_PROCEDURE_QUESTION = re.compile(r"^\s*how\s+(?:can|do|does|should|would)\b", re.I)
 _RELATION_MARKERS = {
     "depends_on": ("依赖", "前置", "先修", "depends", "requires", "prerequisite"),
     "supersedes": ("替代", "取代", "废止", "supersedes", "replaces"),
@@ -110,6 +118,17 @@ _JURISDICTIONS = (
 )
 
 
+@lru_cache(maxsize=256)
+def _ascii_marker(marker: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![a-z0-9_]){re.escape(marker.strip())}(?![a-z0-9_])")
+
+
+def _matches(text: str, marker: str) -> bool:
+    if marker.isascii():
+        return bool(_ascii_marker(marker).search(text))
+    return marker in text
+
+
 def _first_matching_intent(query: str) -> str:
     lowered = query.casefold()
     for intent in (
@@ -120,17 +139,22 @@ def _first_matching_intent(query: str) -> str:
         "procedure",
         "definition",
         "aggregation",
-        "ledger_filter",
     ):
-        if any(marker in lowered for marker in _INTENT_MARKERS[intent]):
+        if any(_matches(lowered, marker) for marker in _INTENT_MARKERS[intent]):
             return intent
+        if intent == "procedure" and _PROCEDURE_QUESTION.match(query):
+            return intent
+    if _LEDGER_FILTER.search(query):
+        return "ledger_filter"
     return "fact"
 
 
 def _audiences(query: str) -> list[str]:
     patterns = (
         r"(?:对于|面向|适用于|适用对象(?:是|为)?)[：:\s]*([^，。；;？?]{2,30})",
-        r"(?:for|applies to)\s+([a-z][a-z0-9 _-]{1,40})",
+        r"\b(?:applies to|intended for|eligible for)\s+([a-z][a-z0-9 _-]{1,40})",
+        r"\bfor\s+((?:(?:all|only|temporary|permanent|part-time|full-time)\s+)*"
+        r"(?:employees|staff|contractors|customers|students|visitors|residents|members|users))\b",
     )
     values: list[str] = []
     for pattern in patterns:
@@ -145,11 +169,13 @@ def _audiences(query: str) -> list[str]:
 def _conditions(query: str) -> list[str]:
     values: list[str] = []
     for match in re.finditer(
-        r"(?:如果|当|在|若|unless|if|when)\s*([^，。；;？?]{2,50})",
+        r"(?:如果|若|\b(?:unless|if)\b|\bwhen\b(?!\s+(?:did|do|does|is|are|was|were|will|should|can)\b))"
+        r"\s*([^，。；;,？?]{2,50})"
+        r"|(?:当|在)\s*([^，。；;,？?]{2,42}?)(?:时|期间|情况下|之前|之后)",
         query,
         re.IGNORECASE,
     ):
-        value = match.group(1).strip()
+        value = (match[1] or match[2]).strip()
         if value and value not in values:
             values.append(value)
     return values
@@ -205,7 +231,7 @@ def requested_field_types(query: str) -> list[str]:
     return [
         field_type
         for field_type, markers in field_markers.items()
-        if any(marker in lowered for marker in markers)
+        if any(_matches(lowered, marker) for marker in markers)
     ]
 
 
@@ -222,21 +248,22 @@ def understand_query(query: str) -> dict[str, Any]:
     article_numbers = requested_articles(query)
     if article_numbers:
         intent = "structural_lookup"
-    if temporal.get("mode") == "current" or any(marker in lowered for marker in _CURRENT_MARKERS):
+    if temporal.get("mode") == "current" or any(_matches(lowered, m) for m in _CURRENT_MARKERS):
         intent = "temporal_current"
     elif temporal.get("requested"):
         intent = "temporal_as_of"
 
-    jurisdictions = [value for value in _JURISDICTIONS if value.casefold() in lowered]
+    jurisdictions = [value for value in _JURISDICTIONS if _matches(lowered, value.casefold())]
     relation_types = [
         relation
         for relation, markers in _RELATION_MARKERS.items()
-        if any(marker in lowered for marker in markers)
+        if any(_matches(lowered, marker) for marker in markers)
     ]
     output_format = "markdown"
-    if any(marker in lowered for marker in ("表格", "对照表", "table")):
+    if ("表格" in lowered or "对照表" in lowered
+            or re.search(r"\b(?:as|in|provide|show|create) (?:a )?table\b", lowered)):
         output_format = "table"
-    elif any(marker in lowered for marker in ("时间线", "timeline")):
+    elif any(_matches(lowered, marker) for marker in ("时间线", "timeline")):
         output_format = "timeline"
 
     page_numbers = {
@@ -275,7 +302,8 @@ def understand_query(query: str) -> dict[str, Any]:
         "conditions": _conditions(query),
         "numeric_constraints": _numeric_constraints(query),
         "aggregation_requested": any(
-            marker in lowered for marker in ("how many", "多少", "总计", "合计", "count", "sum")
+            _matches(lowered, marker)
+            for marker in ("how many", "多少", "总计", "合计", "count", "sum")
         ),
         "relation_types": relation_types,
         "required_evidence": _required_evidence(intent),

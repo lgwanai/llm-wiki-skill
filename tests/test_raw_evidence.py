@@ -19,6 +19,24 @@ from scripts.raw_evidence import (
 from scripts.source_versions import active_source, publish_changes
 
 
+def test_english_rollout_query_returns_chinese_topic_evidence(tmp_path: Path) -> None:
+    wiki = tmp_path / ".wiki"
+    persist_raw_evidence(
+        "# FDE分级判定\n\nFDE 上线后采集运行数据，移交时写清维护人和接手步骤。",
+        "FDE分级判定.md", wiki,
+    )
+    persist_raw_evidence(
+        "# Channels\n\nHow to deliver a deployment after rollout and handle a handoff.",
+        "Channels.md", wiki,
+    )
+    hits = search_raw_evidence(
+        "What does FDE deliver after rollout, and how is it handed off?",
+        wiki, language_page_paths=(),
+    )
+    assert hits[0]["source_name"] == "FDE分级判定.md"
+    assert "维护人和接手步骤" in hits[0]["text"]
+
+
 def test_repair_legacy_images_preserves_original_evidence_after_moving_wiki(tmp_path, monkeypatch):
     wiki = tmp_path / "original" / ".wiki"
     assets = wiki / "pages" / "assets"
@@ -297,7 +315,7 @@ def test_search_attaches_adjacent_context_for_continued_evidence(tmp_path: Path)
     assert any("final numbered step" in item["text"] for item in result["neighbor_evidence"])
 
 
-def test_citation_count_query_boosts_first_author_reference(tmp_path: Path) -> None:
+def test_citation_count_query_returns_first_author_reference(tmp_path: Path) -> None:
     wiki = tmp_path / ".wiki"
     persist_raw_evidence(
         "## Page 1\nOther Author, Long Ouyang. A 2022 paper. (Cited on page 9)\n"
@@ -314,10 +332,11 @@ def test_citation_count_query_boosts_first_author_reference(tmp_path: Path) -> N
     )[0]
 
     assert result["page_number"] == 2
-    assert result["answer_hints"][0]["value"] == 6
+    assert "Long Ouyang, Jane Doe. Main paper, 2022." in result["evidence_excerpt"]
+    assert "(Cited on page 1, 2, 5, 7, 32, 47)" in result["evidence_excerpt"]
 
 
-def test_answer_hints_count_cross_page_learning_outcomes(tmp_path: Path) -> None:
+def test_search_preserves_cross_page_list_and_section_boundary(tmp_path: Path) -> None:
     wiki = tmp_path / ".wiki"
     persist_raw_evidence(
         "## Page 1\nUNIT 8: People\nSWBAT TO ANSWER THESE LEARNING OUTCOMES:\n"
@@ -333,11 +352,14 @@ def test_answer_hints_count_cross_page_learning_outcomes(tmp_path: Path) -> None
         limit=1,
     )[0]
 
-    hint = next(item for item in result["answer_hints"] if "outcome" in item["kind"])
-    assert hint["value"] == 3
+    assert result["page_number"] == 1
+    assert "• Question one?\n• Question two?" in result["evidence_excerpt"]
+    (continued,) = result["neighbor_evidence"]
+    assert continued["page_number"] == 2
+    assert "• Question three?\nUnit 8 Key Assignments:" in continued["text"]
 
 
-def test_answer_hints_count_unique_requested_regulations(tmp_path: Path) -> None:
+def test_search_preserves_regulation_identifiers_and_authorities(tmp_path: Path) -> None:
     wiki = tmp_path / ".wiki"
     persist_raw_evidence(
         "## Page 1\nRegulation 9 HSCA Regulations\nRegulation 10 HSCA Regulations\n"
@@ -352,11 +374,15 @@ def test_answer_hints_count_unique_requested_regulations(tmp_path: Path) -> None
         limit=1,
     )[0]
 
-    hint = next(item for item in result["answer_hints"] if "regulation" in item["kind"])
-    assert hint["value"] == 2
+    assert result["page_number"] == 1
+    excerpt = result["evidence_excerpt"]
+    assert "Regulation 9 HSCA Regulations\nRegulation 10 HSCA Regulations" in excerpt
+    (continued,) = result["neighbor_evidence"]
+    assert continued["page_number"] == 2
+    assert "Regulation 10 HSCA Regulations\nRegulation 18 CQC Regulations" in continued["text"]
 
 
-def test_answer_hints_extract_weekday_close_and_yearly_lease_value(tmp_path: Path) -> None:
+def test_search_preserves_hours_range_and_yearly_lease_series(tmp_path: Path) -> None:
     wiki = tmp_path / ".wiki"
     persist_raw_evidence(
         "## Page 1\nMonday to Thursday: 8.30am – 5.00pm\n"
@@ -374,71 +400,83 @@ def test_answer_hints_extract_weekday_close_and_yearly_lease_value(tmp_path: Pat
         limit=1,
     )[0]
 
-    assert any(hint["value"] == "5.00pm" for hint in closing["answer_hints"])
-    assert any(hint["value"] == "34.7" for hint in lease["answer_hints"])
+    available_pages = {page["page_number"]: page["text"] for page in closing["neighbor_evidence"]}
+    available_pages[closing["page_number"]] = closing["evidence_excerpt"]
+    assert "Monday to Thursday: 8.30am – 5.00pm" in available_pages[1]
+    assert lease["page_number"] == 2
+    assert (
+        "$34.7 million, $26.6 million and $27.9 million for the years ended "
+        "December 31, 2015, 2014 and 2013, respectively."
+    ) in lease["evidence_excerpt"]
 
 
-def _hint_values(tmp_path: Path, source: str, query: str) -> dict[str, object]:
+def _retrieved_excerpt(tmp_path: Path, source: str, query: str) -> str:
     wiki = tmp_path / query.split()[0]
     persist_raw_evidence(source, "source.md", wiki)
     result = search_raw_evidence(query, wiki, limit=1)[0]
-    return {hint["kind"]: hint["value"] for hint in result["answer_hints"]}
+    return result["evidence_excerpt"]
 
 
-def test_answer_hints_extract_definition_method_and_start_year(tmp_path: Path) -> None:
-    definition = _hint_values(
+def test_search_preserves_definition_method_and_qualified_date(tmp_path: Path) -> None:
+    definition = _retrieved_excerpt(
         tmp_path,
         "A sentence maps to [NA] and sub-graph knowledge if it can be partially "
         "verified by the knowledge graph G.",
         "When can a sentence map to both [NA] and a list of sub-graph knowledge?",
     )
-    method = _hint_values(
+    method = _retrieved_excerpt(
         tmp_path,
         "PKG introduces an innovative method for integrating knowledge into "
         "white-box models via directive fine-tuning.",
         "Which method integrates knowledge via directive fine-tuning?",
     )
-    year = _hint_values(
+    year = _retrieved_excerpt(
         tmp_path,
         "I have been involved with child nutrition since about 1954, when I became a teacher.",
         "Since what year has Mr. Kildee been involved with child nutrition?",
     )
 
-    assert definition["definition_condition"].casefold().startswith("if it can")
-    assert method["named_method"] == "PKG"
-    assert year["involvement_start_year"] == "1954"
+    assert "if it can be partially verified by the knowledge graph G" in definition
+    assert (
+        "PKG introduces an innovative method for integrating knowledge into "
+        "white-box models via directive fine-tuning"
+    ) in method
+    assert "since about 1954, when I became a teacher" in year
 
 
-def test_answer_hints_extract_judge_codon_and_paired_financial_value(
+def test_search_preserves_attribution_definitions_and_dated_amounts(
     tmp_path: Path,
 ) -> None:
-    judge = _hint_values(
+    judge = _retrieved_excerpt(
         tmp_path,
         "E. SCOTT BRADLEY, Judge. This is my decision.",
         "The document represents which judges' opinions?",
     )
-    codon = _hint_values(
+    codon = _retrieved_excerpt(
         tmp_path,
         "A point mutation of the codon (TTT) or thymine-thymine-thymine that "
         "defines phenylalanine may change it to another codon.",
         "What does a point mutation of the codon TTT define?",
     )
-    gift_card = _hint_values(
+    gift_card = _retrieved_excerpt(
         tmp_path,
         "As of December 31, 2016 and 2017, our liabilities for unredeemed gift "
         "cards was $2.4 billion and $3.0 billion.",
         "What amount is liabilities for unredeemed gift cards in FY2017 in billion?",
     )
 
-    assert judge["opinion_author_judge"] == "E. Scott Bradley"
-    assert codon["codon_definition"] == "phenylalanine"
-    assert gift_card["unredeemed_gift_card_liability_billions"] == "3.0"
+    assert "E. SCOTT BRADLEY, Judge. This is my decision." in judge
+    assert "codon (TTT) or thymine-thymine-thymine that defines phenylalanine" in codon
+    assert (
+        "As of December 31, 2016 and 2017, our liabilities for unredeemed gift "
+        "cards was $2.4 billion and $3.0 billion."
+    ) in gift_card
 
 
-def test_answer_hints_resolve_case_from_interleaved_footnote_marker(
+def test_search_preserves_interleaved_footnote_marker_and_target(
     tmp_path: Path,
 ) -> None:
-    hints = _hint_values(
+    excerpt = _retrieved_excerpt(
         tmp_path,
         "PIC also never determined if Hanson's qualified immunity defense would "
         "overcome her conflicts of interest. FN54 More discussion. "
@@ -447,11 +485,12 @@ def test_answer_hints_resolve_case_from_interleaved_footnote_marker(
         "Hanson's qualified immunity defense would overcome her conflicts of interest.\"?",
     )
 
-    assert hints["statement_footnote_case"].startswith("FN54. Wong v. Allison")
+    assert "overcome her conflicts of interest. FN54" in excerpt
+    assert "FN54. Wong v. Allison, 208 F.3d 224" in excerpt
 
 
-def test_answer_hints_extract_numbered_steps_and_majority_channel(tmp_path: Path) -> None:
-    steps = _hint_values(
+def test_search_preserves_numbered_steps_and_sales_statement(tmp_path: Path) -> None:
+    steps = _retrieved_excerpt(
         tmp_path,
         "Customizing the function of the Down button "
         "1 Press the Up button to open Settings. "
@@ -459,26 +498,30 @@ def test_answer_hints_extract_numbered_steps_and_majority_channel(tmp_path: Path
         "After you have finished, return to the home screen.",
         "How many steps are needed to customize the function of the Down Button?",
     )
-    channel = _hint_values(
+    channel = _retrieved_excerpt(
         tmp_path,
         "We sell the majority of our products through a software subscription model "
         "where our customers purchase access for a specific period.",
         "What channel is the majority of the products sold through?",
     )
 
-    assert steps["numbered_procedure_step_count"] == 2
-    assert channel["majority_product_sales_channel"] == "a software subscription model"
+    assert (
+        "1 Press the Up button to open Settings. 2 Select an app and customize the function. "
+        "After you have finished"
+    ) in steps
+    assert "the majority of our products through a software subscription model" in channel
 
 
-def test_answer_hints_extract_dated_goodwill_balance(tmp_path: Path) -> None:
-    hints = _hint_values(
+def test_search_preserves_dated_balance_and_reporting_unit_amount(tmp_path: Path) -> None:
+    excerpt = _retrieved_excerpt(
         tmp_path,
         "The goodwill balance was $1,383 million as of January 28, 2023, of which "
         "$891 million related to the health reporting unit.",
         "What goodwill does the company have for the fiscal year ending January 28, 2023?",
     )
 
-    assert hints["goodwill_balance_millions"] == "1383"
+    assert "$1,383 million as of January 28, 2023" in excerpt
+    assert "$891 million related to the health reporting unit" in excerpt
 
 
 def test_ocr_angle_does_not_promote_unrelated_money_page(tmp_path: Path) -> None:
@@ -500,31 +543,38 @@ def test_ocr_angle_does_not_promote_unrelated_money_page(tmp_path: Path) -> None
     assert "money" not in hit["matched_fields"]
 
 
-def test_question_hints_stay_with_the_named_source_revision(tmp_path: Path) -> None:
+def test_named_source_leads_and_its_excerpt_keeps_its_own_hours(tmp_path: Path) -> None:
+    source_keys = {}
     for title, name, text in (
         ("枯蒲集市器材窗口", "a-market.md", "Monday to Thursday: 9.00am–2.15pm"),
         ("潮桥工坊借具窗口", "z-workshop.md", "Monday to Thursday: 10.00am–7.40pm"),
         ("鹭湾外借台须知", "quay.md", "凭卡预约取件。"),
     ):
-        persist_raw_evidence(f"## Page 1\n### {title}\n{text}\n", name, tmp_path)
+        manifest = persist_raw_evidence(f"## Page 1\n### {title}\n{text}\n", name, tmp_path)
+        source_keys[name] = manifest["source_key"]
 
     results = search_raw_evidence("潮桥工坊借具窗口的 Tuesday close 时间？", tmp_path)
-    hinted = [row for row in results if row["answer_hints"]]
-    assert len(hinted) == 1 and hinted[0]["source_name"] == "z-workshop.md"
-    assert hinted[0]["answer_hints"][0]["value"] == "7.40pm"
-    assert hinted[0]["answer_hints"][0]["source_key"] in hinted[0]["id"]
+    assert results[0]["source_name"] == "z-workshop.md"
+    assert source_keys["z-workshop.md"] in results[0]["id"]
+    assert "7.40pm" in results[0]["evidence_excerpt"]
+    assert "2.15pm" not in results[0]["evidence_excerpt"]
 
-    for question in ("鹭湾外借台 Tuesday close 时间？", "When does the window close on Tuesday?"):
-        results = search_raw_evidence(question, tmp_path)
-        assert results and not any(row["answer_hints"] for row in results)
+    results = search_raw_evidence("鹭湾外借台 Tuesday close 时间？", tmp_path)
+    quay = next(row for row in results if row["source_name"] == "quay.md")
+    assert source_keys["quay.md"] in quay["id"]
+    assert "凭卡预约取件" in quay["evidence_excerpt"]
+    assert "2.15pm" not in quay["evidence_excerpt"]
+    assert "7.40pm" not in quay["evidence_excerpt"]
 
 
-def test_question_hints_abstain_on_an_ambiguous_same_name(tmp_path: Path) -> None:
+def test_ambiguous_same_name_results_keep_distinct_source_evidence(tmp_path: Path) -> None:
     for source_id, hours in (("a" * 24, "2.15pm"), ("b" * 24, "7.40pm")):
         persist_raw_evidence(
             f"Monday to Thursday: 9.00am–{hours}", "manual.md", tmp_path,
             source_id=source_id,
         )
     results = search_raw_evidence("When does the counter in manual.md close on Tuesday?", tmp_path)
-    assert len(results) == 2
-    assert not any(row["answer_hints"] for row in results)
+    assert {row["source_id"]: row["evidence_excerpt"].strip() for row in results} == {
+        "a" * 24: "Monday to Thursday: 9.00am–2.15pm",
+        "b" * 24: "Monday to Thursday: 9.00am–7.40pm",
+    }

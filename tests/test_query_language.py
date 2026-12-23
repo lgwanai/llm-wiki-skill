@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+import search
+
 from scripts import query_language
 
 
@@ -50,3 +53,17 @@ def test_custom_wiki_glossary_extends_bridge(tmp_path: Path) -> None:
     )
 
     assert any("circuit breaker window" in variant for variant in variants)
+
+
+def test_glossary_only_expansion_does_not_scan_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_scan(pages_dir: Path) -> None:
+        raise AssertionError(f"Scanned pages for a glossary-only lookup: {pages_dir}")
+
+    monkeypatch.setattr(search, "_pages_signature", unexpected_scan)
+    pages = tmp_path / "pages"
+    glossary = tmp_path / "query_lexicon.yaml"
+    glossary.write_text("熔断窗口: circuit breaker window\n", encoding="utf-8")
+    variants = query_language.cross_language_variants("熔断窗口", pages, page_paths=())
+    assert variants == ["circuit breaker window"]

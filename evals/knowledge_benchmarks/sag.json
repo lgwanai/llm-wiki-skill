@@ -1,0 +1,29 @@
+{
+  "data_repo": "https://huggingface.co/datasets/osunlp/HippoRAG_2",
+  "data_revision": "5ec05b38deecc3318bb432c69865959c56058990",
+  "reference_repo": "https://github.com/Zleap-AI/SAG-Benchmark",
+  "reference_commit": "bb7f82751ba1576219f9d9ebd021128603d130c3",
+  "datasets": {
+    "musique": {
+      "passages": 11656,
+      "sha256": ["98ed4e21d3076532f6388d42320fb809599c63a0d8dffca8ece5e41922be6b46", "73157a03ce3f0b1a5673dd5dc12bb970c24976dbffc688af9eecdd758c97ffcb"],
+      "reference_sha256": "115188cdaa38619352195533c09aa029929d337073f0d97f9f1da8d66121820f",
+      "agentic_sha256": "c1bb1db99c55e2416e377366b70c87b6ec3a3c9e8781ef82c9a57a08dd0a46c4",
+      "original_sag_paper": {"Recall@5": 0.8036, "Recall@10": 0.8337, "answer_f1": 0.6115}
+    },
+    "2wikimultihopqa": {
+      "passages": 6119,
+      "sha256": ["895cba294064df0c3302c76847b1fc08d99b5619f7663dfaa3b65cd780f1cac4", "9d6e352952aafb18dab22bf8195039461321a44a949df902ae83bce134ad238a"],
+      "reference_sha256": "ff0a8e6705491a8e10e581808b522be0a174ce3af3a9fbd64f6f4d96fe88b870",
+      "agentic_sha256": "4628489d8162b34dd3fff21d00fb92e176621e45fa1965135e153756fa821eec",
+      "original_sag_paper": {"Recall@5": 0.9334, "Recall@10": 0.9357, "answer_f1": 0.7806}
+    },
+    "hotpotqa": {
+      "passages": 9811,
+      "sha256": ["3ad9c0bcbf93f41d7004ca6007049c904d2605046b314a2f7ecfb379c64cba6d", "9333647b922382776cd2cb02893b390d77984df85a91bfa8be411284978aca7d"],
+      "reference_sha256": "e42c484ef1cc36fd8fde93e8b887332b1e022f2b836e22f1e7d3ac008d97eb4c",
+      "agentic_sha256": "cac4c5267c8687bed2f3b6414cac70ca1c304f395cc1c135c9f0437e155ad677",
+      "original_sag_paper": {"Recall@5": 0.965, "Recall@10": 0.977, "answer_f1": 0.7966}
+    }
+  }
+}

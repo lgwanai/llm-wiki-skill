@@ -19,6 +19,25 @@ def test_plan_query_detects_ledger_intent():
     assert "metadata" in plan["preferred_streams"]
 
 
+def test_document_subjects_and_substrings_do_not_request_a_ledger():
+    assert query.plan_query("What does a portable enclosure protect?")["intent"] == "fact"
+    assert query.plan_query("How do I convert a table to an image?")["intent"] == "procedure"
+    assert query.plan_query("List records with an outstanding balance")["intent"] == "ledger_filter"
+
+
+def test_plan_distinguishes_audience_and_conditions_from_question_wording():
+    plan = query.plan_query("What is a classification rule for drawing jobs?")
+    assert plan["conditions"] == []
+    assert plan["audiences"] == []
+    assert plan["jurisdictions"] == []
+    assert query.plan_query("Where is the log if the scanner fails?")["conditions"] == [
+        "the scanner fails",
+    ]
+    assert query.plan_query("What forms are intended for contractors?")["audiences"] == [
+        "contractors",
+    ]
+
+
 def test_plan_query_defers_lifecycle_decision_for_current_intent():
     plan = query.plan_query("目前最新的 API 限额是多少")
 
@@ -144,16 +163,17 @@ def test_default_search_streams_are_wiki_native(monkeypatch):
     }
 
 
-def test_enabling_embeddings_adds_vector_stream(monkeypatch):
+def test_query_streams_are_non_vector_even_for_legacy_configuration(monkeypatch):
     monkeypatch.delenv("LLM_WIKI_SEARCH_STREAMS", raising=False)
     monkeypatch.setattr(
         query,
         "get_query_config",
-        lambda: {"search_streams": "metadata,bm25,graph,ledger"},
+        lambda: {"search_streams": "metadata,bm25,graph,ledger,vector"},
     )
-    monkeypatch.setattr(query, "get_embeddings_config", lambda: {"enabled": True})
 
-    assert "vector" in query.enabled_search_streams()
+    assert query.enabled_search_streams() == {"metadata", "bm25", "graph", "ledger"}
+    monkeypatch.setenv("LLM_WIKI_SEARCH_STREAMS", "raw,vector")
+    assert query.enabled_search_streams() == {"raw"}
 
 
 def test_rewrite_query_returns_lexical_variants_only(monkeypatch):

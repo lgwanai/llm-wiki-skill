@@ -190,9 +190,8 @@ settings, a compile command with no explicit mode uses `auto`.
 
 ### `embeddings`
 
-Embeddings are optional for experiments and benchmarks. They are not part of
-the default LLM Wiki query path, which searches compiled pages and graph data
-directly.
+Legacy vector experiments read the `embeddings` section. Wiki queries use
+the native evidence and event indexes, compiled pages, and typed graph links.
 
 ```yaml
 embeddings:

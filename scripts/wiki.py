@@ -134,6 +134,9 @@ def cmd_query(
         import query as qm
 
         options = {}
+        configured_mode = mode or qm.get_query_config().get("synthesis_mode")
+        if mode != "llm" and (not synthesis or configured_mode != "llm"):
+            options["interactive_search"] = True
         if conversation_input is not None:
             from query_conversation import validate_history
 
@@ -300,6 +303,17 @@ def cmd_init() -> dict:
 
     for d in dirs:
         d.mkdir(parents=True, exist_ok=True)
+
+    # A newly initialized Wiki starts with the same native index used by publication.
+    from raw_evidence import evidence_revisions
+    from retrieval_index import index_path, rebuild
+    from search import _page_snapshot
+    from source_versions import publication_view
+
+    if not index_path(wiki_dir).exists():
+        with publication_view(wiki_dir):
+            _, revisions = _page_snapshot(pages_dir)
+            rebuild(wiki_dir, revisions, evidence_revisions(wiki_dir))
 
     index_file = pages_dir / "index.md"
     if not index_file.exists():
@@ -498,7 +512,11 @@ Environment:
     ocr_parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
 
     query_parser = subparsers.add_parser("query", help="Query wiki")
-    query_parser.add_argument("question", help="Question to answer")
+    query_parser.add_argument("question", nargs="?", help="Omit for interactive Agent dialogue")
+    query_parser.add_argument(
+        "--agent-stream", action="store_true",
+        help="Use the normal Agent turn and render its signed verified result once",
+    )
     query_parser.add_argument(
         "--conversation-stdin",
         action="store_true",
@@ -541,6 +559,10 @@ Environment:
         default=None,
         help="Maximum retrieval hops (default: 3, hard limit: 5)",
     )
+
+    once_parser = subparsers.add_parser("query-once", help="Answer with verified source excerpts")
+    once_parser.add_argument("question", nargs="?", help="Read questions from stdin if omitted")
+    once_parser.add_argument("--json", action="store_true", help="Print one JSON result per question")
 
     dream_parser = subparsers.add_parser(
         "dream", help="Run query-driven maintenance in the background"
@@ -760,7 +782,12 @@ Environment:
 
     args = parser.parse_args()
 
-    if args.command == "init":
+    if args.command == "query-once":
+        from query_once import run
+
+        run(args.question, json_output=args.json)
+
+    elif args.command == "init":
         from agent_capabilities import CONFIG_NAME, remember_capabilities, resolve_agent
 
         try:
@@ -856,6 +883,17 @@ Environment:
             sys.exit(code)
 
     elif args.command == "query":
+        if args.question is None:
+            if (args.mode == "llm" or args.format != "markdown" or args.json or args.file_back
+                    or args.conversation_stdin or args.no_synthesis or args.debug_search
+                    or args.single_hop or args.max_hops is not None):
+                query_parser.error("Supply a question when using single-query options")
+            from wiki_dialogue import run_dialogue
+
+            run_dialogue(agent_stream=args.agent_stream)
+            return
+        if args.agent_stream:
+            query_parser.error("--agent-stream requires an interactive session")
         try:
             from dream import cancel_active_dream
 

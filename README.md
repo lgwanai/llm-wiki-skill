@@ -110,7 +110,7 @@ wiki query "Where does the workflow hand off to Finance?" --no-synthesis --debug
 wiki query "Summarize the approved escalation process" --file-back
 ```
 
-Optional semantic search uses embedded Zvec and an embedding model. Install with `python -m pip install -e '.[vector]'`, enable `embeddings`, and add `vector` to `query.search_streams`. Optional FlagEmbedding reranking uses `python -m pip install -e '.[rerank]'` and `reranker.enabled`. The native retrieval streams remain available when these layers are disabled or unavailable. [Hybrid retrieval](references/hybrid-search.md) · [Answer verification commands](docs/CLI.md#answer-evidence-verification)
+Use `python scripts/search.py --index-events` from the Wiki project to prepare local event retrieval. The query resolves named entities and uses indexed SQL joins to expand from related source events. Each event has a source locator and an original text span. [Query workflow](references/query-workflow.md) · [Answer verification commands](docs/CLI.md#answer-evidence-verification)
 
 ## Query and manage structured tables
 

@@ -21,26 +21,24 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 from collections import Counter
-from functools import lru_cache
+from collections.abc import Callable
+from functools import cached_property, lru_cache
 from pathlib import Path
+from types import ModuleType
 
 sys.path.insert(0, str(Path(__file__).parent))
 import yaml
 from confidence import normalize_confidence
 from config import get_wiki_dir
-
-try:
-    import jieba
-except ImportError:
-    jieba = None
-
 from source_versions import (
     atomic_bytes,
     consistent_read,
     current_compiled_table,
     publication_read_memo,
+    publication_view,
 )
 
 WIKI_DIR = get_wiki_dir()
@@ -50,8 +48,18 @@ ENTITIES_FILE = os.path.join(GRAPH_DIR, "entities.json")
 EDGES_FILE = os.path.join(GRAPH_DIR, "edges.json")
 
 
-def _load_jieba_entities():
+@lru_cache(maxsize=1)
+def _chinese_tokenizer() -> ModuleType | None:
+    try:
+        import jieba
+    except ImportError:
+        return None
+    return jieba
+
+
+def _load_jieba_entities() -> None:
     """Add Chinese entity names to jieba's dictionary for better tokenization."""
+    jieba = _chinese_tokenizer()
     if jieba is None:
         return
     try:
@@ -84,6 +92,7 @@ _BM25_CACHE_VERSION = 4
 _METADATA_CACHE_VERSION = 5
 _CLAIM_CACHE_VERSION = 2
 _VISUAL_CACHE_VERSION = 1
+_NATIVE_SCAN_MIN_PAGES = 128
 _CLAIM_FIELD_WEIGHTS = {
     "subject": 2.4,
     "predicate": 3.0,
@@ -122,6 +131,57 @@ def _page_snapshot(pages_dir: str | Path) -> tuple[tuple[str, str], dict[str, st
 
 def _pages_signature(pages_dir: str | Path = PAGES_DIR) -> tuple[str, str]:
     return _page_snapshot(pages_dir)[0]
+
+
+def _load_page_records(
+    signature: tuple[str, str],
+    cache_file: Path,
+    version: int,
+    build_records: Callable[[Path, Path], list[dict]],
+) -> list[dict]:
+    """Reuse records by exact page revision and remove records for deleted pages."""
+    root = Path(signature[0])
+    current_signature, revisions = _page_snapshot(root)
+    payload = {}
+    try:
+        cached = json.loads(cache_file.read_bytes())
+        if (
+            isinstance(cached, dict)
+            and cached.get("version") == version
+            and isinstance(cached.get("items"), list)
+        ):
+            payload = cached
+    except (ValueError, OSError):
+        pass
+
+    if payload.get("signature") == list(signature):
+        items = payload["items"]
+        if "file_revisions" in payload:
+            return items
+    else:
+        previous_items: dict[str, list[dict]] = {}
+        previous_revisions = payload.get("file_revisions", {})
+        if previous_revisions:
+            for item in payload["items"]:
+                previous_items.setdefault(item["path"], []).append(item)
+        items = []
+        for path, revision in revisions.items():
+            if previous_revisions.get(path) == revision:
+                items.extend(previous_items.get(path, ()))
+            else:
+                items.extend(build_records(Path(path), root))
+
+    if current_signature == signature:
+        updated: dict = {"version": version}
+        # Metadata's existing disk format includes root, while claims only use signature.
+        if cache_file.name == _METADATA_CACHE_FILE.name:
+            updated["root"] = str(root)
+        updated.update(signature=signature, file_revisions=revisions, items=items)
+        try:
+            atomic_bytes(cache_file, json.dumps(updated, ensure_ascii=False).encode("utf-8"))
+        except OSError:
+            pass
+    return items
 
 
 def _pages_changed(pages_dir: str | Path = PAGES_DIR) -> bool:
@@ -181,10 +241,14 @@ def _load_json(path: str) -> dict | list:
 
 def _load_json_safe(path: str, default: dict | list) -> dict | list:
     try:
-        stat = Path(path).stat()
-        return _cached_json(path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
+        return _cached_json(*_graph_file_revision(path))
     except (json.JSONDecodeError, OSError):
         return default
+
+
+def _graph_file_revision(path: str) -> tuple[str, int, int, int, int]:
+    stat = Path(path).stat()
+    return path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
 
 
 @lru_cache(maxsize=8)
@@ -264,7 +328,8 @@ def _tokenize(text: str) -> list[str]:
     """Split text into tokens: jieba for Chinese, regex for English."""
     tokens: list[str] = []
     cjk_chars = sum(1 for c in text if "一" <= c <= "鿿")
-    if cjk_chars > 0 and jieba is not None:
+    jieba = _chinese_tokenizer() if cjk_chars else None
+    if jieba is not None:
         tokens.extend(w for w in jieba.cut(text) if len(w.strip()) > 1)
     else:
         tokens.extend(re.findall(r"[a-z0-9]+", text.lower()))
@@ -274,6 +339,7 @@ def _tokenize(text: str) -> list[str]:
     return tokens
 
 
+@lru_cache(maxsize=16_384)
 def _stem(word: str) -> str:
     """Simple suffix-stripping stemmer. English only — CJK passed through."""
     if any("一" <= c <= "鿿" for c in word):
@@ -287,6 +353,220 @@ def _stem(word: str) -> str:
     elif word.endswith("ion") and len(word) > 5:
         word = word[:-3]
     return word
+
+
+@lru_cache(maxsize=8192)
+def _candidate_text(path: str, revision: str) -> tuple[str, str, str, bool]:
+    """Read cheap lexical fields without tokenizing or parsing claims in frontmatter."""
+    try:
+        text = Path(path).read_text(encoding="utf-8").casefold()
+    except (OSError, UnicodeError):
+        return "", "", "", False
+    if text.startswith("---\n"):
+        metadata, separator, body = text[4:].partition("\n---\n")
+        if not separator:
+            metadata, body = "", text
+    else:
+        metadata, body = "", text
+    lead_metadata = re.split(r"\n(?:claims|source_citations|visuals):", metadata, maxsplit=1)[0]
+    title = re.search(r"^title:[ \t]*(.+)$", lead_metadata, re.MULTILINE)
+    heading = re.search(r"^#\s+(.+)$", body, re.MULTILINE)
+    names = [Path(path).stem.casefold().replace("-", " ")]
+    names.extend(match[1] for match in (title, heading) if match)
+    return " ".join(names), lead_metadata, text, "![" in body or "\nvisuals:" in metadata
+
+
+class _FocusedPage:
+    def __init__(self, path: Path, root: Path) -> None:
+        self.path = path
+        self.root = root
+
+    @cached_property
+    def parts(self) -> tuple[dict, str]:
+        return _read_page_parts(str(self.path))
+
+    @cached_property
+    def claims(self) -> list[tuple[dict, dict[str, str]]]:
+        return _parsed_claims(self.path, self.root, self.parts)
+
+    @cached_property
+    def metadata(self) -> list[dict]:
+        return _metadata_records(self.path, self.root, parts=self.parts)
+
+
+@lru_cache(maxsize=768)
+def _focused_page(path: str, root: Path, revision: str) -> _FocusedPage:
+    return _FocusedPage(Path(path), root)
+
+
+class FocusedSearch:
+    """Detailed scorers share a bounded set of pages for one interactive search."""
+
+    def __init__(
+        self, root: Path, revisions: dict[str, str], terms: set[str], *, corpus_size: int
+    ) -> None:
+        self.root = root
+        self.paths = tuple(revisions)
+        self.pages = [_focused_page(path, root, revision) for path, revision in revisions.items()]
+        self.terms = terms
+        self.corpus_size = corpus_size
+
+    @cached_property
+    def bm25(self) -> tuple[dict, Counter, float]:
+        docs = {
+            str(page.path): _bm25_document(
+                page.path, page.root, parts=page.parts, terms=self.terms
+            )
+            for page in self.pages
+        }
+        return _bm25_statistics(docs)
+
+    @cached_property
+    def claims(self) -> tuple[list[dict], Counter[str], dict[str, list[int]], list[str]]:
+        @lru_cache(maxsize=4096)
+        def matching_fields(text: str) -> Counter:
+            return _term_statistics(text, self.terms)[0]
+
+        items = []
+        for page in self.pages:
+            for item, source_fields in page.claims:
+                text = item["text"].casefold()
+                if any(term in text for term in self.terms):
+                    tokens = matching_fields(text)
+                    fields = {
+                        name: counts
+                        for name, value in source_fields.items()
+                        if (counts := matching_fields(value))
+                    }
+                else:
+                    tokens, fields = (), {}
+                items.append({**item, "tokens": tokens, "fields": fields})
+        return _claim_postings(items)
+
+    @cached_property
+    def metadata(self) -> list[dict]:
+        return [item for page in self.pages for item in page.metadata]
+
+    @cached_property
+    def visuals(self) -> list[dict]:
+        if self.corpus_size < _NATIVE_SCAN_MIN_PAGES:
+            # Keep the existing small visual cache used by attachment-only imports.
+            return _load_visual_index(self.root)
+        return [
+            item
+            for page in self.pages
+            for item in _visual_records_for_page(page.path, page.root, parts=page.parts)
+        ]
+
+
+def _literal_matches(root: Path, terms: list[str], timeout: float) -> set[str] | None:
+    """Run native multi-pattern search as a shortlist filter when ripgrep is available."""
+    if not terms or timeout <= 0 or any("\n" in term or "\r" in term for term in terms):
+        return None
+    try:
+        found = subprocess.run(
+            [
+                "rg", "--no-config", "--hidden", "--no-ignore", "--glob", "*.md",
+                "--ignore-case", "--fixed-strings", "--files-with-matches", "--null",
+                "--file", "-", "--", ".",
+            ],
+            cwd=root,
+            input=("\n".join(terms) + "\n").encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if found.returncode not in (0, 1):
+        return None
+    return {str(root / os.fsdecode(path)) for path in found.stdout.split(b"\0") if path}
+
+
+def focus_page_search(
+    pages_dir: Path, variants: list[str], limit: int,
+    *,
+    include_visuals: bool,
+    allows_path: Callable[[str], bool],
+    native_timeout: float = 0.35,
+) -> FocusedSearch:
+    """Shortlist full-text, title, and metadata matches without rebuilding disk indexes."""
+    from query_multihop import query_terms
+
+    signature, revisions = _page_snapshot(pages_dir)
+    root = Path(signature[0])
+    terms: dict[str, None] = {}
+    scorer_terms = set()
+    for variant in variants:
+        # Preserve phrases and identifiers as well as segmented terms.
+        keywords = sorted(query_terms(variant), key=lambda term: (-len(term), term))
+        tokens = _tokenize(variant.casefold())
+        terms.update(dict.fromkeys(keywords + tokens))
+        scorer_terms.update(_stem(token) for token in tokens)
+    usable = [term for term in terms if len(term) > 1][:28] or list(terms)[:8]
+    max_pages = max(64, min(160, 8 * limit))
+    native = None
+    if len(revisions) >= _NATIVE_SCAN_MIN_PAGES:
+        if (root.parent / "graph" / ".retrieval.sqlite3").is_file():
+            try:
+                from retrieval_index import candidate_paths
+            except ImportError:
+                pass
+            else:
+                indexed = candidate_paths(root.parent, revisions, usable, max(384, 6 * max_pages))
+                if indexed is not None and len(indexed) >= max_pages:
+                    if sum(1 for path in indexed if allows_path(path)) >= max_pages:
+                        native = indexed
+        if native is None:
+            native = _literal_matches(root, usable, native_timeout)
+    # Sparse hits are cheap to check against the full snapshot, including filename
+    # matches and Unicode case-folding that can differ from the native matcher.
+    scan = revisions
+    if native is not None and len(native) >= max_pages:
+        scan = {}
+        for path, revision in revisions.items():
+            name = Path(path).stem.casefold().replace("-", " ")
+            if path in native or any(term in name for term in usable):
+                scan[path] = revision
+    document_frequency: Counter[str] = Counter()
+    matches: list[tuple[str, dict[str, float], bool]] = []
+    for path, revision in scan.items():
+        names, metadata, text, has_visual = _candidate_text(path, revision)
+        fields = {}
+        for term in usable:
+            count = text.count(term)
+            if count or term in names:
+                fields[term] = (
+                    1.0 + 0.2 * min(5, count)
+                    + 2.5 * (term in names) + 0.8 * (term in metadata)
+                )
+        if fields:
+            document_frequency.update(fields.keys())
+            matches.append((path, fields, has_visual))
+    weights = {
+        term: math.log1p(len(revisions) / (1 + count))
+        for term, count in document_frequency.items()
+    }
+    matches.sort(key=lambda row: -sum(weights[term] * value for term, value in row[1].items()))
+    selected: dict[str, None] = {}
+    visual_paths: dict[str, None] = {}
+    max_visual_pages = 16 if include_visuals else 0
+    for path, _, has_visual in matches:
+        has_slot = len(selected) < max_pages
+        has_visual_slot = has_visual and len(visual_paths) < max_visual_pages
+        if (has_slot or has_visual_slot) and allows_path(path):
+            if has_slot:
+                selected[path] = None
+            if has_visual_slot:
+                visual_paths[path] = None
+        if len(selected) == max_pages and len(visual_paths) == max_visual_pages:
+            break
+    return FocusedSearch(
+        root,
+        {path: revisions[path] for path in selected | visual_paths},
+        scorer_terms,
+        corpus_size=len(revisions),
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -308,49 +588,9 @@ def _bm25_corpus(signature: tuple[str, str], cache_file: Path) -> tuple[dict, Co
             if previous_revisions.get(file) == revision and file in previous_docs:
                 docs[file] = previous_docs[file]
                 continue
-            path = Path(file)
-            fm, body = _read_page_parts(str(path))
-            headings = " ".join(re.findall(r"^#{1,6}\s+(.+)$", body, re.MULTILINE))
-            facts = " ".join(
-                re.findall(
-                    r"^##\s+(?:Key Facts|关键事实).*?(?=^##\s+|\Z)",
-                    body,
-                    re.MULTILINE | re.DOTALL,
-                )
-            )
-            field_texts = {
-                "concept_id": path.relative_to(root).with_suffix("").as_posix(),
-                "title": str(fm.get("title", path.stem)),
-                "tags": " ".join(_as_list(fm.get("tags"))),
-                "description": str(fm.get("description", "")),
-                "facts": facts,
-                "headings": headings,
-                "body": body,
-            }
-            fields: dict[str, dict] = {}
-            all_tokens: list[str] = []
-            for name, text in field_texts.items():
-                tokens = [_stem(t) for t in _tokenize(text)]
-                fields[name] = {"freqs": Counter(tokens), "length": len(tokens)}
-                all_tokens.extend(tokens)
-            sections = []
-            for heading, section_text in _markdown_sections(body):
-                section_tokens = [_stem(t) for t in _tokenize(section_text)]
-                if section_tokens:
-                    sections.append(
-                        {
-                            "heading": heading,
-                            "freqs": Counter(section_tokens),
-                            "length": len(section_tokens),
-                        }
-                    )
-            if all_tokens:
-                docs[file] = {
-                    "freqs": Counter(all_tokens),
-                    "length": len(all_tokens),
-                    "fields": fields,
-                    "sections": sections,
-                }
+            document = _bm25_document(Path(file), root)
+            if document["length"]:
+                docs[file] = document
         if current_signature == signature:
             try:
                 payload = {
@@ -364,6 +604,83 @@ def _bm25_corpus(signature: tuple[str, str], cache_file: Path) -> tuple[dict, Co
             except OSError:
                 pass
 
+    return _bm25_statistics(docs)
+
+
+_CJK = re.compile(r"[\u4e00-\u9fff]+")
+_ASCII_WORD = re.compile(r"[a-z0-9]+")
+
+
+def _term_statistics(text: str, terms: set[str] | None) -> tuple[Counter, int]:
+    if terms is None:
+        tokens = [_stem(token) for token in _tokenize(text)]
+        return Counter(tokens), len(tokens)
+    folded = text.casefold()
+    words = _ASCII_WORD.findall(folded)
+    counts = Counter(stem for word in words if (stem := _stem(word)) in terms)
+    cjk_terms = [term for term in terms if _CJK.search(term)]
+    for term in cjk_terms:
+        if count := folded.count(term):
+            counts[term] = count
+    # Approximate the length normalization without segmenting the entire candidate text.
+    length = len(words) + sum((len(run) + 1) // 2 for run in _CJK.findall(folded))
+    return counts, length
+
+
+def _bm25_document(
+    path: Path,
+    root: Path,
+    *,
+    parts: tuple[dict, str] | None = None,
+    terms: set[str] | None = None,
+) -> dict:
+    fm, body = _read_page_parts(str(path)) if parts is None else parts
+    headings = " ".join(re.findall(r"^#{1,6}\s+(.+)$", body, re.MULTILINE))
+    facts = " ".join(
+        re.findall(
+            r"^##\s+(?:Key Facts|关键事实).*?(?=^##\s+|\Z)",
+            body,
+            re.MULTILINE | re.DOTALL,
+        )
+    )
+    field_texts = {
+        "concept_id": path.relative_to(root).with_suffix("").as_posix(),
+        "title": str(fm.get("title", path.stem)),
+        "tags": " ".join(_as_list(fm.get("tags"))),
+        "description": str(fm.get("description", "")),
+        "facts": facts,
+        "headings": headings,
+        "body": body,
+    }
+    fields: dict[str, dict] = {}
+    all_tokens: Counter = Counter()
+    total_length = 0
+    for name, text in field_texts.items():
+        counts, length = _term_statistics(text, terms)
+        fields[name] = {"freqs": counts, "length": length}
+        all_tokens.update(counts)
+        total_length += length
+    sections = []
+    for heading, section_text in _markdown_sections(body):
+        counts, length = _term_statistics(section_text, terms)
+        if counts:
+            sections.append(
+                {
+                    "heading": heading,
+                    "freqs": counts,
+                    "length": length,
+                }
+            )
+
+    return {
+        "freqs": all_tokens,
+        "length": total_length,
+        "fields": fields,
+        "sections": sections,
+    }
+
+
+def _bm25_statistics(docs: dict) -> tuple[dict, Counter, float]:
     frequencies: Counter[str] = Counter()
     for doc in docs.values():
         frequencies.update(doc["freqs"].keys())
@@ -371,16 +688,21 @@ def _bm25_corpus(signature: tuple[str, str], cache_file: Path) -> tuple[dict, Co
     return docs, frequencies, avg_length
 
 
-def bm25_search(query: str, pages_dir: str, limit: int = 10) -> list[dict]:
+def bm25_search(
+    query: str, pages_dir: str, limit: int = 10, *, focus: FocusedSearch | None = None
+) -> list[dict]:
     """Field-weighted BM25F search over native OKF concepts."""
     k1, b = 1.5, 0.75
     query_terms = [_stem(t) for t in _tokenize(query)]
     if not query_terms:
         return []
 
-    signature = _pages_signature(pages_dir)
-    cache_file = Path(signature[0]).parent / "graph" / _BM25_CACHE_FILE.name
-    docs, doc_freq, avg_dl = _bm25_corpus(signature, cache_file)
+    if focus is None:
+        signature = _pages_signature(pages_dir)
+        cache_file = Path(signature[0]).parent / "graph" / _BM25_CACHE_FILE.name
+        docs, doc_freq, avg_dl = _bm25_corpus(signature, cache_file)
+    else:
+        docs, doc_freq, avg_dl = focus.bm25
     num_docs = len(docs)
     inverse_frequency = {}
     for term in set(query_terms):
@@ -506,9 +828,11 @@ def _resolve_visual_image(page_path: Path, target: str) -> tuple[str, str]:
     return (str(candidate), str(candidate)) if candidate.is_file() else (target, "")
 
 
-def _visual_records_for_page(path: Path, pages_dir: str | Path) -> list[dict]:
+def _visual_records_for_page(
+    path: Path, pages_dir: str | Path, *, parts: tuple[dict, str] | None = None,
+) -> list[dict]:
     """Normalize structured ``visuals`` metadata and legacy Markdown images."""
-    fm, body = _read_page_parts(str(path))
+    fm, body = _read_page_parts(str(path)) if parts is None else parts
     page_id = path.relative_to(Path(pages_dir)).with_suffix("").as_posix()
     raw_visuals = fm.get("visuals", [])
     if isinstance(raw_visuals, dict):
@@ -633,14 +957,18 @@ def _cached_visual_index(signature: tuple[str, str], cache_file: Path) -> list[d
     return records
 
 
-def visual_search(query: str, pages_dir: str | Path = PAGES_DIR, limit: int = 10) -> list[dict]:
+def visual_search(
+    query: str, pages_dir: str | Path = PAGES_DIR, limit: int = 10,
+    *, focus: FocusedSearch | None = None,
+) -> list[dict]:
     """Search chart, diagram, timeline, and other structured visual evidence."""
     query_terms = [_stem(term) for term in _tokenize(query)]
     if not query_terms:
         return []
     query_phrase = query.casefold().strip()
     grouped: dict[str, dict] = {}
-    for record in _load_visual_index(pages_dir):
+    records = _load_visual_index(pages_dir) if focus is None else focus.visuals
+    for record in records:
         frequencies = Counter(record.get("tokens", []))
         score = sum(
             1.0 + math.log1p(frequencies.get(term, 0))
@@ -724,67 +1052,69 @@ def _normalize_date(value) -> str:
 
 def build_metadata_index(pages_dir: str | Path = PAGES_DIR) -> list[dict]:
     """Build a page metadata index from frontmatter search fields."""
-    items: list[dict] = []
-    for path in _known_page_paths(pages_dir):
-        fm, body = _read_page_parts(str(path))
-        title_match = re.search(r"^#\s+(.+)$", body, flags=re.MULTILINE)
-        title = title_match.group(1).strip() if title_match else fm.get("title", path.stem)
-        from okf import concept_id
+    root = Path(pages_dir)
+    return [record for path in _known_page_paths(root) for record in _metadata_records(path, root)]
 
-        fields = {
-            "id": concept_id(path, pages_dir),
-            "name": fm.get("title", title),
-            "type": fm.get("type", ""),
-            "summary": fm.get("description", ""),
-            "aliases": _as_list(fm.get("aliases")),
-            "keywords": list(
-                dict.fromkeys(_as_list(fm.get("tags")) + _as_list(fm.get("keywords")))
-            ),
-            "questions": _as_list(fm.get("questions")),
-            "facts": fm.get("facts", {}),
-            # Date fields for date-based retrieval (compile creation / source publication).
-            "created_at": _normalize_date(fm.get("timestamp")),
-            "published_at": _normalize_date(fm.get("timestamp")),
-            "effective_from": _normalize_date(
-                fm.get("effective_from") or fm.get("valid_from") or fm.get("effective_at")
-            ),
-            "effective_until": _normalize_date(fm.get("effective_until") or fm.get("valid_until")),
-            "supersedes": _as_list(fm.get("supersedes")),
-            "superseded_by": _as_list(fm.get("superseded_by")),
+
+def _metadata_records(
+    path: Path, pages_dir: Path, *, parts: tuple[dict, str] | None = None,
+) -> list[dict]:
+    fm, body = _read_page_parts(str(path)) if parts is None else parts
+    title_match = re.search(r"^#\s+(.+)$", body, flags=re.MULTILINE)
+    title = title_match.group(1).strip() if title_match else fm.get("title", path.stem)
+    from okf import concept_id
+
+    fields = {
+        "id": concept_id(path, pages_dir),
+        "name": fm.get("title", title),
+        "type": fm.get("type", ""),
+        "summary": fm.get("description", ""),
+        "aliases": _as_list(fm.get("aliases")),
+        "keywords": list(dict.fromkeys(_as_list(fm.get("tags")) + _as_list(fm.get("keywords")))),
+        "questions": _as_list(fm.get("questions")),
+        "facts": fm.get("facts", {}),
+        # Date fields for date-based retrieval (compile creation / source publication).
+        "created_at": _normalize_date(fm.get("timestamp")),
+        "published_at": _normalize_date(fm.get("timestamp")),
+        "effective_from": _normalize_date(
+            fm.get("effective_from") or fm.get("valid_from") or fm.get("effective_at")
+        ),
+        "effective_until": _normalize_date(fm.get("effective_until") or fm.get("valid_until")),
+        "supersedes": _as_list(fm.get("supersedes")),
+        "superseded_by": _as_list(fm.get("superseded_by")),
+    }
+    # Build searchable text including facts
+    facts_text = ""
+    facts_dict = fields["facts"]
+    if isinstance(facts_dict, dict):
+        facts_text = " ".join(f"{k} {v}" for k, v in facts_dict.items())
+    searchable = " ".join(
+        [
+            str(fields["id"]),
+            str(fields["name"]),
+            str(fields["type"]),
+            str(fields["summary"]),
+            " ".join(fields["aliases"]),
+            " ".join(fields["keywords"]),
+            " ".join(fields["questions"]),
+            facts_text,
+            title,
+            str(fields["effective_from"]),
+            str(fields["effective_until"]),
+            " ".join(fields["supersedes"]),
+            " ".join(fields["superseded_by"]),
+        ]
+    )
+    return [
+        {
+            "page_id": fields["id"],
+            "path": str(path),
+            "title": title,
+            "searchable": searchable,
+            "tokens": [_stem(t) for t in _tokenize(searchable)],
+            **fields,
         }
-        # Build searchable text including facts
-        facts_text = ""
-        facts_dict = fields["facts"]
-        if isinstance(facts_dict, dict):
-            facts_text = " ".join(f"{k} {v}" for k, v in facts_dict.items())
-        searchable = " ".join(
-            [
-                str(fields["id"]),
-                str(fields["name"]),
-                str(fields["type"]),
-                str(fields["summary"]),
-                " ".join(fields["aliases"]),
-                " ".join(fields["keywords"]),
-                " ".join(fields["questions"]),
-                facts_text,
-                title,
-                str(fields["effective_from"]),
-                str(fields["effective_until"]),
-                " ".join(fields["supersedes"]),
-                " ".join(fields["superseded_by"]),
-            ]
-        )
-        items.append(
-            {
-                "page_id": fields["id"],
-                "path": str(path),
-                "title": title,
-                "searchable": searchable,
-                "tokens": [_stem(t) for t in _tokenize(searchable)],
-                **fields,
-            }
-        )
-    return items
+    ]
 
 
 def _load_metadata_index(pages_dir: str | Path = PAGES_DIR) -> list[dict]:
@@ -796,43 +1126,14 @@ def _load_metadata_index(pages_dir: str | Path = PAGES_DIR) -> list[dict]:
 
 @lru_cache(maxsize=2)
 def _cached_metadata_index(signature: tuple[str, str], cache_file: Path) -> list[dict]:
-    root = signature[0]
-    if cache_file.is_file():
-        try:
-            data = json.loads(cache_file.read_text(encoding="utf-8"))
-            valid = (
-                data.get("version") == _METADATA_CACHE_VERSION
-                and data.get("root") == root
-                and data.get("signature") == list(signature)
-                and isinstance(data.get("items"), list)
-            )
-            if valid:
-                return data["items"]
-        except (json.JSONDecodeError, OSError):
-            pass
-
-    items = build_metadata_index(root)
-    try:
-        atomic_bytes(
-            cache_file,
-            json.dumps(
-                {
-                    "version": _METADATA_CACHE_VERSION,
-                    "root": root,
-                    "signature": signature,
-                    "items": items,
-                },
-                ensure_ascii=False,
-            ).encode("utf-8"),
-        )
-    except OSError:
-        pass
-    return items
+    return _load_page_records(signature, cache_file, _METADATA_CACHE_VERSION, _metadata_records)
 
 
-def metadata_search(query: str, pages_dir: str, limit: int = 10) -> list[dict]:
+def metadata_search(
+    query: str, pages_dir: str, limit: int = 10, *, focus: FocusedSearch | None = None
+) -> list[dict]:
     """Search page frontmatter: aliases, keywords, summary, questions."""
-    items = _load_metadata_index(pages_dir)
+    items = _load_metadata_index(pages_dir) if focus is None else focus.metadata
     query_terms = [_stem(t) for t in _tokenize(query)]
     if not items or not query_terms:
         return []
@@ -883,72 +1184,77 @@ def metadata_search(query: str, pages_dir: str, limit: int = 10) -> list[dict]:
 
 def build_claim_index(pages_dir: str | Path = PAGES_DIR) -> list[dict]:
     """Build retrieval units from explicit and deterministically derived claims."""
+    root = Path(pages_dir)
+    build_records = _claim_record_builder()
+    return [record for path in _known_page_paths(root) for record in build_records(path, root)]
+
+
+def _parsed_claims(
+    path: Path, pages_dir: Path, parts: tuple[dict, str],
+) -> list[tuple[dict, dict[str, str]]]:
+    """Keep normalized claims and source fields independent of query tokenization."""
     from knowledge_claims import claim_text, extract_claims, source_authority
     from okf import concept_id
 
+    metadata, body = parts
+    page_id = concept_id(path, pages_dir)
+    authority = source_authority(metadata)
+    items = []
+    for claim in extract_claims(metadata, body, page_id):
+        fields = {}
+        for name in _CLAIM_FIELD_WEIGHTS:
+            value = claim.get(name, "")
+            fields[name] = " ".join(str(part) for part in value) if isinstance(value, list) else str(value)
+        item = {
+            "page_id": page_id,
+            "path": str(path),
+            "page_type": str(metadata.get("type", "concept")),
+            "page_title": str(metadata.get("title", path.stem)),
+            "claim": claim,
+            "text": claim_text(claim),
+            "authority": authority,
+        }
+        items.append((item, fields))
+    return items
+
+
+def _claim_record_builder() -> Callable[..., list[dict]]:
     @lru_cache(maxsize=4096)
     def field_frequencies(text: str) -> dict[str, int]:
         return dict(Counter(_stem(token) for token in _tokenize(text)))
 
-    items: list[dict] = []
-    for path in _known_page_paths(pages_dir):
-        metadata, body = _read_page_parts(str(path))
-        page_id = concept_id(path, pages_dir)
-        authority = source_authority(metadata)
-        for claim in extract_claims(metadata, body, page_id):
-            text = claim_text(claim)
-            tokens = [_stem(token) for token in _tokenize(text)]
+    def build_records(
+        path: Path, pages_dir: Path, *, parts: tuple[dict, str] | None = None,
+    ) -> list[dict]:
+        items: list[dict] = []
+        parsed = _parsed_claims(path, pages_dir, _read_page_parts(str(path)) if parts is None else parts)
+        for item, source_fields in parsed:
+            tokens = [_stem(token) for token in _tokenize(item["text"])]
             if not tokens:
                 continue
-            fields = {}
-            for field in _CLAIM_FIELD_WEIGHTS:
-                raw = claim.get(field, "")
-                field_text = (
-                    " ".join(str(value) for value in raw) if isinstance(raw, list) else str(raw)
-                )
-                if counts := field_frequencies(field_text):
-                    fields[field] = counts
-            items.append(
-                {
-                    "page_id": page_id,
-                    "path": str(path),
-                    "page_type": str(metadata.get("type", "concept")),
-                    "page_title": str(metadata.get("title", path.stem)),
-                    "claim": claim,
-                    "text": text,
-                    "tokens": tokens,
-                    "fields": fields,
-                    "authority": authority,
-                }
-            )
-    return items
+            fields = {
+                name: counts
+                for name, value in source_fields.items()
+                if (counts := field_frequencies(value))
+            }
+            items.append({**item, "tokens": tokens, "fields": fields})
+        return items
+
+    return build_records
 
 
 @lru_cache(maxsize=2)
 def _load_claim_index(
     signature: tuple[str, str], cache_file: Path
 ) -> tuple[list[dict], Counter[str], dict[str, list[int]], list[str]]:
-    root = signature[0]
-    items = None
-    try:
-        data = json.loads(cache_file.read_text(encoding="utf-8"))
-        if (
-            isinstance(data, dict)
-            and data.get("version") == _CLAIM_CACHE_VERSION
-            and data.get("signature") == list(signature)
-            and isinstance(data.get("items"), list)
-        ):
-            items = data["items"]
-    except (ValueError, OSError):
-        pass
-    if items is None:
-        items = build_claim_index(root)
-        try:
-            payload = {"version": _CLAIM_CACHE_VERSION, "signature": signature, "items": items}
-            atomic_bytes(cache_file, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-        except OSError:
-            pass
+    items = _load_page_records(signature, cache_file, _CLAIM_CACHE_VERSION, _claim_record_builder())
 
+    return _claim_postings(items)
+
+
+def _claim_postings(
+    items: list[dict],
+) -> tuple[list[dict], Counter[str], dict[str, list[int]], list[str]]:
     frequencies: Counter[str] = Counter()
     postings: dict[str, list[int]] = {}
     folded_texts = []
@@ -990,11 +1296,16 @@ def claim_search(
     pages_dir: str,
     limit: int = 10,
     plan: dict | None = None,
+    *,
+    focus: FocusedSearch | None = None,
 ) -> list[dict]:
     """Search atomic claims, then group matches back to canonical OKF pages."""
-    signature = _pages_signature(pages_dir)
-    cache_file = Path(signature[0]).parent / "graph" / _CLAIM_CACHE_FILE.name
-    items, frequencies, postings, folded_texts = _load_claim_index(signature, cache_file)
+    if focus is None:
+        signature = _pages_signature(pages_dir)
+        cache_file = Path(signature[0]).parent / "graph" / _CLAIM_CACHE_FILE.name
+        items, frequencies, postings, folded_texts = _load_claim_index(signature, cache_file)
+    else:
+        items, frequencies, postings, folded_texts = focus.claims
     query_terms = [_stem(token) for token in _tokenize(query)]
     if not items or not query_terms:
         return []
@@ -1115,22 +1426,12 @@ def _normalize_match_text(text: str) -> str:
     return re.sub(r"[\s_\-./:]+", "", text.lower())
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=16_384)
 def _graph_name_terms(text: str) -> frozenset[str]:
     return frozenset(_stem(term) for term in _tokenize(text))
 
 
-def _entity_match_score(
-    query_lower: str, query_norm: str, query_terms: frozenset[str], entity_id: str, entity: dict,
-) -> float:
-    """Score how strongly a natural-language query mentions an entity.
-
-    Symbolic matching — no embeddings. Anchors queries to compiled wiki
-    entities and aliases before graph traversal.
-    """
-    if not query_norm and not query_terms:
-        return 0.0
-
+def _normalized_entity_names(entity_id: str, entity: dict) -> tuple[tuple[str, str, str], ...]:
     names = [
         entity_id,
         str(entity.get("id", "")),
@@ -1138,17 +1439,62 @@ def _entity_match_score(
     ]
     names.extend(_as_list(entity.get("aliases")))
     names.extend(_as_list(entity.get("keywords")))
+    return tuple(
+        (name, name.lower(), normalized)
+        for raw_name in dict.fromkeys(names)
+        if (name := str(raw_name).strip()) and (normalized := _normalize_match_text(name))
+    )
+
+
+@lru_cache(maxsize=4)
+def _graph_entities(
+    revision: tuple[str, int, int, int, int],
+) -> tuple[dict, dict[str, tuple[tuple[str, str, str], ...]]]:
+    data = _cached_json(*revision)
+    if not isinstance(data, dict):
+        return {}, {}
+    names = {
+        entity_id: _normalized_entity_names(entity_id, entity)
+        for entity_id, entity in data.items()
+        if isinstance(entity, dict)
+    }
+    return data, names
+
+
+@lru_cache(maxsize=4)
+def _indexed_graph_edges(revision: tuple[str, int, int, int, int]) -> dict[str, list[dict]]:
+    data = _cached_json(*revision)
+    edges = data.get("edges", []) if isinstance(data, dict) else []
+    adjacent: dict[str, list[dict]] = {}
+    for edge in edges:
+        source, target = edge.get("source"), edge.get("target")
+        adjacent.setdefault(source, []).append(edge)
+        if target != source:
+            adjacent.setdefault(target, []).append(edge)
+    return adjacent
+
+
+def graph_adjacency(graph_dir: Path) -> dict[str, list[dict]]:
+    """Reuse the adjacency index until the graph's edge file changes."""
+    try:
+        return _indexed_graph_edges(_graph_file_revision(str(graph_dir / "edges.json")))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _entity_match_score(
+    query_lower: str,
+    query_norm: str,
+    query_terms: frozenset[str],
+    names: tuple[tuple[str, str, str], ...],
+    entity: dict,
+) -> float:
+    """Score exact, substring, and token matches for one entity."""
+    if not query_norm and not query_terms:
+        return 0.0
 
     score = 0.0
-    for raw_name in names:
-        name = str(raw_name).strip()
-        if not name:
-            continue
-        name_lower = name.lower()
-        name_norm = _normalize_match_text(name)
-        if not name_norm:
-            continue
-
+    for name, name_lower, name_norm in names:
         # Exact match
         if query_norm == name_norm or query_lower == name_lower:
             score = max(score, 1.0)
@@ -1175,36 +1521,48 @@ def _entity_match_score(
     return round(score * (0.85 + min(max(confidence, 0.0), 1.0) * 0.15), 4)
 
 
-def _entity_page_path(entity_id: str, entity: dict, pages_dir: str | Path) -> str:
+def _entity_page_path(
+    entity_id: str, entity: dict, pages_dir: Path, resolve_id: Callable[[str], str],
+) -> str:
     page_rel = str(entity.get("page", "")).strip()
     if page_rel:
         path = Path(pages_dir).parent / page_rel
         if path.exists():
             return str(path)
-    return _page_path_for_id(entity_id, pages_dir)
+    return resolve_id(entity_id)
 
 
 def graph_search(query: str, graph_dir: str, limit: int = 10) -> list[dict]:
     """Entity-aware graph traversal search — symbolic, no embeddings."""
     graph_path = Path(graph_dir)
-    entities_data = _load_json_safe(str(graph_path / "entities.json"), {})
-    if not isinstance(entities_data, dict):
-        entities_data = {}
-    edges_data = _load_json_safe(str(graph_path / "edges.json"), {"edges": []})
-    all_edges = edges_data.get("edges", []) if isinstance(edges_data, dict) else []
-
-    if not entities_data:
+    try:
+        entities_data, names = _graph_entities(_graph_file_revision(str(graph_path / "entities.json")))
+    except (json.JSONDecodeError, OSError):
+        return []
+    if not names:
         return []
 
     pages_dir = graph_path.parent / "pages"
+
+    @lru_cache(maxsize=1)
+    def paths_by_stem() -> dict[str, str]:
+        paths: dict[str, str] = {}
+        for path in _known_page_paths(pages_dir):
+            # Duplicate stems are ambiguous unless the full Concept ID is present.
+            paths[path.stem] = "" if path.stem in paths else str(path)
+        return paths
+
+    def resolve_id(identifier: str) -> str:
+        normalized = identifier.strip().split("#", 1)[0].lstrip("/").removesuffix(".md")
+        direct = pages_dir / f"{normalized}.md"
+        return str(direct) if direct.is_file() else paths_by_stem().get(Path(normalized).name, "")
+
     query_lower = query.lower()
     query_norm = _normalize_match_text(query)
     query_terms = _graph_name_terms(query)
     scored_entities: list[tuple[str, float]] = []
-    for eid, entity in entities_data.items():
-        if not isinstance(entity, dict):
-            continue
-        score = _entity_match_score(query_lower, query_norm, query_terms, eid, entity)
+    for eid, entity_names in names.items():
+        score = _entity_match_score(query_lower, query_norm, query_terms, entity_names, entities_data[eid])
         if score > 0:
             scored_entities.append((eid, score))
 
@@ -1213,12 +1571,7 @@ def graph_search(query: str, graph_dir: str, limit: int = 10) -> list[dict]:
     relation_query = any(term in query_lower for term in _RELATION_QUERY_TERMS)
     requested_types = _requested_relation_types(query)
     neighbor_scores: dict[str, tuple[float, str, str, list[str]]] = {}
-    adjacent: dict[str, list[dict]] = {}
-    for edge in all_edges:
-        source, target = edge.get("source"), edge.get("target")
-        adjacent.setdefault(source, []).append(edge)
-        if target != source:
-            adjacent.setdefault(target, []).append(edge)
+    adjacent = graph_adjacency(graph_path)
 
     for eid, match_score in sorted(scored_entities, key=lambda item: -item[1])[:limit]:
         if eid in visited:
@@ -1251,7 +1604,7 @@ def graph_search(query: str, graph_dir: str, limit: int = 10) -> list[dict]:
                                 [eid, other],
                             )
         connected.sort(key=lambda item: not item.get("relation_relevant", False))
-        path = _entity_page_path(eid, entity, pages_dir)
+        path = _entity_page_path(eid, entity, pages_dir, resolve_id)
         results.append(
             {
                 "entity_id": eid,
@@ -1303,7 +1656,7 @@ def graph_search(query: str, graph_dir: str, limit: int = 10) -> list[dict]:
             if not isinstance(entity, dict):
                 continue
             visited.add(eid)
-            path = _entity_page_path(eid, entity, pages_dir)
+            path = _entity_page_path(eid, entity, pages_dir, resolve_id)
             results.append(
                 {
                     "entity_id": eid,
@@ -1669,7 +2022,6 @@ def eval_retrieval(eval_file: str | Path, limit: int = 5) -> dict:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-@consistent_read(lambda: WIKI_DIR)
 def _main() -> None:
     parser = argparse.ArgumentParser(description="llm-wiki Hybrid Search")
     parser.add_argument("query", nargs="?", help="Search query")
@@ -1682,8 +2034,77 @@ def _main() -> None:
     parser.add_argument("--impact", help="Impact analysis (entity ID)")
     parser.add_argument("--related", help="Find entities related to this entity ID")
     parser.add_argument("--doctor", action="store_true", help="Diagnose retrieval index health")
+    parser.add_argument(
+        "--index-candidates", action="store_true",
+        help="Prepare the incremental candidate and source evidence cache",
+    )
+    parser.add_argument(
+        "--index-events", action="store_true",
+        help="Build the local event, entity, and enabled relation indexes",
+    )
+    parser.add_argument(
+        "--index-relations", action="store_true",
+        help="Enable and compile original-source predicates using installed spaCy language models",
+    )
+    parser.add_argument(
+        "--compile-predicates", action="store_true",
+        help="Compile recurring predicate paraphrases via signed-in Codex Standard, then refresh events",
+    )
     parser.add_argument("--eval", dest="eval_file", help="Evaluate retrieval with a jsonl file")
     args = parser.parse_args()
+
+    if args.index_relations or args.compile_predicates:
+        from directed_index import rebuild as rebuild_relations
+        from event_index import rebuild as rebuild_events
+        from proof_neighborhood import compile_neighborhood
+
+        report = rebuild_relations(WIKI_DIR)
+        if args.compile_predicates:
+            from predicate_vocabulary import compile_vocabulary
+
+            report["vocabulary"] = compile_vocabulary(WIKI_DIR)
+        report["event_index"] = rebuild_events(WIKI_DIR)
+        report["compiled_neighborhood"] = compile_neighborhood(WIKI_DIR)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+
+    _search_main(args, parser)
+
+
+@consistent_read(lambda: WIKI_DIR)
+def _search_main(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    # Model-assisted compilation above snapshots and checks its own revisions.
+    # Never hold the publication lock while waiting for a remote response.
+    if args.index_events:
+        from directed_index import refresh_enabled
+        from event_index import rebuild as rebuild_events
+        from proof_neighborhood import compile_neighborhood
+
+        relations = refresh_enabled(WIKI_DIR)
+        report = rebuild_events(WIKI_DIR)
+        if relations is not None:
+            relations["compiled_neighborhood"] = compile_neighborhood(WIKI_DIR)
+            report["relation_index"] = relations
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+
+    if args.index_candidates:
+        from directed_index import refresh_enabled
+        from event_index import rebuild as rebuild_events
+        from proof_neighborhood import compile_neighborhood
+        from raw_evidence import evidence_revisions
+        from retrieval_index import rebuild
+
+        with publication_view(WIKI_DIR):
+            _, revisions = _page_snapshot(PAGES_DIR)
+            report = rebuild(WIKI_DIR, revisions, evidence_revisions(WIKI_DIR))
+        relations = refresh_enabled(WIKI_DIR)
+        report["event_index"] = rebuild_events(WIKI_DIR)
+        if relations is not None:
+            relations["compiled_neighborhood"] = compile_neighborhood(WIKI_DIR)
+            report["relation_index"] = relations
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
 
     if args.doctor:
         print(json.dumps(search_doctor(WIKI_DIR), indent=2, ensure_ascii=False, default=str))

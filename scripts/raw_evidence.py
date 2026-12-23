@@ -23,6 +23,7 @@ from typing import Any
 from uuid import uuid4
 
 try:
+    from .document_evidence import BLOCK_VERSION, block_records
     from .legal_articles import article_spans, requested_articles
     from .markdown_assets import (
         local_image_target,
@@ -34,6 +35,7 @@ try:
         active_source,
         atomic_bytes,
         json_bytes,
+        publication_read_memo,
         publication_view,
         publication_write,
         publish_changes,
@@ -42,6 +44,7 @@ try:
         strip_secrets,
     )
 except ImportError:
+    from document_evidence import BLOCK_VERSION, block_records
     from legal_articles import article_spans, requested_articles
     from markdown_assets import (
         local_image_target,
@@ -53,6 +56,7 @@ except ImportError:
         active_source,
         atomic_bytes,
         json_bytes,
+        publication_read_memo,
         publication_view,
         publication_write,
         publish_changes,
@@ -376,6 +380,7 @@ def persist_raw_evidence(
             "path": str(page_path),
             "text": unit_text,
             "text_sha256": _sha256_text(unit_text),
+            "blocks": block_records(unit_text, code=code_evidence),
             "page_sha256": _sha256_text(page_content),
             "reviewed_visual": observation,
             "headings": [] if code_evidence else _headings(unit_text),
@@ -411,6 +416,8 @@ def persist_raw_evidence(
         "source_chars": len(content),
         "locator_units_expected": len(units),
         "locator_units_indexed": len(records),
+        "block_version": BLOCK_VERSION,
+        "blocks_indexed": sum(len(record["blocks"]) for record in records),
         "articles_indexed": sum(record["locator_type"] == "article" for record in records),
         "tables_indexed": table_total,
         "visual_locators_indexed": sum(bool(record["reviewed_visual"]) for record in records),
@@ -465,6 +472,11 @@ def verify_evidence_bundle(manifest_path: str | Path) -> dict[str, Any]:
             complete = complete and manifest.get("articles_indexed") == sum(
                 unit["locator_type"] == "article" for unit in units
             )
+        if "block_version" in manifest:
+            complete = (
+                complete and manifest["block_version"] == BLOCK_VERSION
+                and manifest.get("blocks_indexed") == sum(len(row["blocks"]) for row in records)
+            )
         for index, (unit, record) in enumerate(zip(units, records), start=1):
             page = f"page-{index:04d}.md"
             complete = (
@@ -480,6 +492,12 @@ def verify_evidence_bundle(manifest_path: str | Path) -> dict[str, Any]:
                     "locator", "locator_type", "page_number", "text",
                 ))
                 and record["text_sha256"] == _sha256_text(unit["text"])
+                and (
+                    "block_version" not in manifest
+                    or record["blocks"] == block_records(
+                        unit["text"], code=bool(manifest.get("code_evidence")),
+                    )
+                )
                 and (root / "pages" / page).is_file()
                 and (
                     "page_sha256" not in record
@@ -788,428 +806,335 @@ def _excerpt(text: str, terms: list[str], max_chars: int = 4200) -> str:
 def _load_records(wiki_dir: str | Path) -> tuple[tuple[dict[str, Any], ...], Counter[str]]:
     root = Path(wiki_dir).expanduser().resolve() / "source" / "evidence"
     with publication_view(root.parent.parent):
-        active_keys = set()
-        for pointer in (root / ".active").glob("*.json"):
-            active_keys.add(read_json(pointer).get("source_key"))
+        memo = publication_read_memo(root.parent.parent)
+        key = ("raw_records", root)
+        if memo is not None and key in memo:
+            return memo[key]
+        records = _cached_records(evidence_revisions(wiki_dir))
+        if memo is not None:
+            memo[key] = records
+        return records
+
+
+def _evidence_revision(path: Path) -> tuple[Path, int, int, int, int]:
+    stat = path.stat()
+    return path, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino
+
+
+def evidence_revisions(wiki_dir: str | Path) -> tuple[tuple[Path, int, int, int, int], ...]:
+    root = Path(wiki_dir).expanduser().resolve() / "source" / "evidence"
+    with publication_view(root.parent.parent):
+        memo = publication_read_memo(root.parent.parent)
+        cache_key = ("active_evidence_revisions", root)
+        if memo is not None and cache_key in memo:
+            return memo[cache_key]
+        pointers = _evidence_pointers(root)
+        active_keys = {item.get("source_key") for item in pointers}
+        active_ids = {item.get("source_id") for item in pointers if item.get("source_id")}
+        active_versions = {
+            (item.get("source_name"), item.get("source_version")) for item in pointers
+            if item.get("source_name") and item.get("source_version")
+        }
         signature = []
         for path in sorted(root.glob("*/evidence.jsonl")):
             try:
                 if path.parent.name not in active_keys:
                     if re.search(r"-[a-f0-9]{24}-[a-f0-9]{32}$", path.parent.name):
                         continue
-                    if not (path.parent / "manifest.json").is_file():
+                    manifest_path = path.parent / "manifest.json"
+                    if not manifest_path.is_file():
                         continue
-                stat = path.stat()
-                revision = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino)
-                signature.append((path, *revision))
+                    manifest = _cached_pointer(_evidence_revision(manifest_path))
+                    if manifest.get("source_id") in active_ids or (
+                        manifest.get("source_name"), manifest.get("source_version"),
+                    ) in active_versions:
+                        continue
+                signature.append(_evidence_revision(path))
             except (OSError, ValueError):
                 continue
-        return _cached_records(tuple(signature))
+        result = tuple(signature)
+        if memo is not None:
+            memo[cache_key] = result
+        return result
+
+
+@lru_cache(maxsize=8192)
+def _cached_pointer(revision: tuple[Path, int, int, int, int]) -> dict:
+    result = read_json(revision[0])
+    return result if isinstance(result, dict) else {}
+
+
+def _evidence_pointers(root: Path) -> tuple[dict, ...]:
+    memo = publication_read_memo(root.parent.parent)
+    key = ("evidence_pointers", root)
+    if memo is not None and key in memo:
+        return memo[key]
+    pointers = []
+    for path in (root / ".active").glob("*.json"):
+        try:
+            pointers.append(_cached_pointer(_evidence_revision(path)))
+        except (ValueError, OSError):
+            continue
+    result = tuple(pointers)
+    if memo is not None:
+        memo[key] = result
+    return result
+
+
+def _named_source_key(wiki_dir: str | Path, query: str) -> str | None:
+    """Resolve only an explicit, unique name from the current source catalog."""
+    lowered = query.casefold()
+    root = Path(wiki_dir).expanduser().resolve() / "source" / "evidence"
+    matches = {}
+    for pointer in _evidence_pointers(root):
+        name = str(pointer.get("source_name") or "").casefold()
+        stem = Path(name).stem
+        key = str(pointer.get("source_key") or "")
+        if not name or not re.fullmatch(r"[^/\\]+-[a-f0-9]{24}-[a-f0-9]{32}", key):
+            continue
+        if name in lowered:
+            matches[key] = 2
+        elif len(stem) >= 4 and re.search(r"[\u4e00-\u9fff]", stem) and stem in lowered:
+            matches[key] = 1
+        elif any(f"{left}{stem}{right}" in lowered for left, right in (
+            ('"', '"'), ('《', '》'), ('`', '`'),
+        )):
+            matches[key] = 1
+    exact = [key for key, strength in matches.items() if strength == 2]
+    if len(matches) == 1:
+        return next(iter(matches))
+    if len(exact) == 1:
+        # Prefer a full filename only over the same basename with another extension.
+        pointers = _evidence_pointers(root)
+        stems = {
+            Path(str(pointer.get("source_name") or "").casefold()).stem
+            for pointer in pointers if pointer.get("source_key") in matches
+        }
+        return exact[0] if len(stems) == 1 else None
+    return None
+
+
+def _named_value_request(query: str) -> str:
+    field = re.search(
+        r"(课时|课程时长|发布日期|截止日期|版本号|作者)\s*(?:是)?"
+        r"(?:多少|什么|哪天|谁)(?:呢)?[？?。\s]*$",
+        query,
+    )
+    qualifiers = (
+        r"分别|比较|区别|较早|最新|最晚|排除|不含|折算|换算|如果|假如|"
+        r"以及|另外|同时|去年|今年|上次|旧版"
+    )
+    if not field or re.search(qualifiers, query):
+        return ""
+    if len(re.findall(r"[？?]", query)) > 1:
+        return ""
+    return field[1]
+
+
+def _unique_document_value(query: str, text: str, workbook: bool) -> str:
+    """Extract a literal scalar only from an unambiguous field or worksheet."""
+    label = _named_value_request(query)
+    if not label:
+        return ""
+    if workbook:
+        headings = list(re.finditer(r"^##[ \t]+([^\n]+)$", text, re.M))
+        named = []
+        normalized = query.casefold()
+        for index, heading in enumerate(headings):
+            name = heading[1].strip().casefold()
+            parts = re.findall(r"[a-z0-9]{2,}|[\u4e00-\u9fff]{2,}", name)
+            if name in normalized or len(parts) >= 2 and all(word in normalized for word in parts):
+                end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
+                named.append(text[heading.end() : end])
+        if len(named) != 1:
+            return ""
+        text = named[0]
+    values = set()
+    field_label = r"(?:课时|课程时长|总时长)" if label in {"课时", "课程时长"} else re.escape(label)
+    for line in text.splitlines():
+        cells = [part.strip().strip("* ") for part in line.strip().strip("|").split("|")]
+        head = re.sub(r"^[-#*\s]+", "", cells[0]) if cells else ""
+        if len(cells) > 1 and re.fullmatch(field_label, head) and cells[1]:
+            values.add(cells[1])
+        if literal := re.match(rf"{field_label}\s*[：:]\s*(.+)$", head):
+            values.add(literal[1])
+        if workbook and label in {"课时", "课程时长"} and re.match(
+            r"[0-9]+\s*天\s*[，,]\s*共\s*[0-9]+(?:\.[0-9]+)?\s*(?:小时|学时)", head
+        ):
+            values.add(head)
+    if len(values) != 1:
+        return ""
+    value = next(iter(values))
+    return value if 0 < len(value) <= 160 else ""
+
+
+def search_named_source(
+    query: str, wiki_dir: Path, plan: dict[str, Any], limit: int,
+) -> list[dict[str, Any]]:
+    """Try one explicitly named source; callers can fall back to the whole Wiki."""
+    if not (
+        _named_value_request(query) or _requested_level_count(query) or plan.get("article_numbers")
+    ):
+        return []
+    with publication_view(wiki_dir):
+        source_key = _named_source_key(wiki_dir, query)
+        if not source_key:
+            return []
+        return search_raw_evidence(
+            query, wiki_dir, limit=limit, plan=plan, language_page_paths=(), source_key=source_key
+        )
+
+
+def _requested_level_count(query: str) -> int:
+    levels = re.search(
+        r"的\s*([二三四五六七八九2-9])\s*(?:个)?等级\s*(?:分别)?是(?:什么|哪些)[？?\s]*$",
+        query,
+    )
+    if not levels or re.search(r"以及|还要|另外|[？?].+[？?]", query):
+        return 0
+    return int(levels[1]) if levels[1].isascii() else "零一二三四五六七八九".index(levels[1])
+
+
+def _numbered_level_labels(query: str, text: str) -> tuple[str, ...]:
+    """Copy a complete, consistently labeled series from one named source unit."""
+    count = _requested_level_count(query)
+    if not count:
+        return ()
+    labels: dict[tuple[str, str], dict[int, set[str]]] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip().lstrip("# ")
+        match = re.fullmatch(
+            r"([^。；·:：|]{0,18}?)([一二三四五六七八九1-9])级([^。；·:：|]{0,12})"
+            r"\s*[·:：]\s*([^。；|]{1,60})", line,
+        )
+        if match:
+            family = (match[1].strip(), match[3].strip())
+            rank = int(match[2]) if match[2].isascii() else "零一二三四五六七八九".index(match[2])
+            labels.setdefault(family, {}).setdefault(rank, set()).add(line)
+    expected_ranks = set(range(1, count + 1))
+    complete = [
+        by_rank for by_rank in labels.values()
+        if by_rank.keys() == expected_ranks and all(len(items) == 1 for items in by_rank.values())
+    ]
+    if len(complete) != 1:
+        return ()
+    return tuple(next(iter(complete[0][rank])) for rank in range(1, count + 1))
+
+
+def _decode_evidence_bundle(path: Path) -> tuple[list[dict[str, Any]], Counter[str]]:
+    records: list[dict[str, Any]] = []
+    vocabulary: Counter[str] = Counter()
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.strip() and isinstance(record := json.loads(line), dict):
+                searchable = str(record.get("text", ""))
+                if observation := record.get("reviewed_visual"):
+                    searchable += "\n" + observation
+                text = searchable.casefold()
+                vocabulary.update(re.findall(r"[a-z][a-z0-9_-]{3,}", text))
+                record["path"] = str(path.parent / "pages" / Path(record["id"]).name) + ".md"
+                record["_folded_text"] = text
+                record["_normalized_text"] = re.sub(r"\s+", " ", text)
+                records.append(record)
+    except (OSError, ValueError):
+        pass
+    return records, vocabulary
 
 
 @lru_cache(maxsize=2)
 def _cached_records(
     signature: tuple[tuple[Path, int, int, int, int], ...],
 ) -> tuple[tuple[dict[str, Any], ...], Counter[str]]:
+    projections = {}
+    if signature:
+        wiki_dir = signature[0][0].parents[3]
+        if (wiki_dir / "graph" / ".retrieval.sqlite3").is_file():
+            try:
+                if __package__:
+                    from .retrieval_index import read_evidence_projections
+                else:
+                    from retrieval_index import read_evidence_projections
+            except ImportError:
+                pass
+            else:
+                projections = read_evidence_projections(wiki_dir, signature)
     records: list[dict[str, Any]] = []
     vocabulary: Counter[str] = Counter()
     for path, *_ in signature:
-        try:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if line.strip() and isinstance(record := json.loads(line), dict):
-                    searchable = str(record.get("text", ""))
-                    if observation := record.get("reviewed_visual"):
-                        searchable += "\n" + observation
-                    text = searchable.casefold()
-                    vocabulary.update(re.findall(r"[a-z][a-z0-9_-]{3,}", text))
-                    record["path"] = str(path.parent / "pages" / Path(record["id"]).name) + ".md"
-                    record["_folded_text"] = text
-                    record["_normalized_text"] = re.sub(r"\s+", " ", text)
-                    records.append(record)
-        except (OSError, json.JSONDecodeError):
-            continue
+        bundle = projections.get(path)
+        bundle_rows, bundle_terms = bundle if bundle is not None else _decode_evidence_bundle(path)
+        records.extend(bundle_rows)
+        vocabulary.update(bundle_terms)
     return tuple(records), vocabulary
 
 
-def _hint_source_records(
-    query: str, records: tuple[dict[str, Any], ...]
-) -> tuple[dict[str, Any], ...]:
-    """Select a single source revision before running document-level extractors."""
-    if not re.search(r"[a-zA-Z]{3}", query):
-        return ()
-    by_source: dict[str, list[dict[str, Any]]] = {}
-    for record in records:
-        by_source.setdefault(record["source_key"], []).append(record)
-    if len(by_source) == 1:
-        return records
-
-    # Shared file names and shared heading prefixes are ambiguous. Route only
-    # a unique named source, even when a different source ranks first.
-    name_query = re.sub(r"[-_]+", " ", query.casefold())
-    compact_query = re.sub(r"\s+", "", name_query)
-    scores = {}
-    for key, units in by_source.items():
-        stem = re.sub(r"[-_]+", " ", Path(units[0]["source_name"]).stem.casefold())
-        score = 0
-        if len(stem) >= 4 and re.search(rf"(?<![a-z0-9]){re.escape(stem)}(?![a-z0-9])", name_query):
-            score = len(stem)
-        for unit in units:
-            for heading in unit.get("headings", []):
-                title = str(heading.get("title", "")).strip()
-                prefix = re.match(r"[\u3400-\u9fff]{4,}", title)
-                if not prefix:
-                    continue
-                name = prefix[0]
-                while len(name) >= 4 and name not in compact_query:
-                    name = name[:-1]
-                if len(name) >= 4:
-                    score = max(score, len(name))
-        if score:
-            scores[key] = score
-    best = max(scores.values(), default=0)
-    winners = [key for key, score in scores.items() if score == best]
-    return tuple(by_source[winners[0]]) if len(winners) == 1 else ()
-
-
-def _deterministic_answer_hints(
-    query: str, records: tuple[dict[str, Any], ...]
+def search_indexed_blocks(
+    variants: list[str], wiki_dir: Path, limit: int, plan: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Derive answer hints from one explicitly scoped source revision."""
-    lowered = query.casefold()
+    """Fetch current source pages through the bounded block index for ordinary lookups."""
+    if plan.get("intent") not in {"fact", "definition", "procedure", "comparison", "relationship"}:
+        return []
+    if plan.get("temporal_context", {}).get("requested") or any(plan.get(key) for key in (
+        "aggregation_requested", "article_numbers", "page_numbers", "numeric_constraints",
+        "field_types", "jurisdictions", "audiences", "conditions", "structural_terms",
+    )):
+        return []
+    if __package__:
+        from .retrieval_index import page_revision, source_candidates
+    else:
+        from retrieval_index import page_revision, source_candidates
 
-    @lru_cache(maxsize=1)
-    def full_text() -> str:
-        ordered = sorted(
-            records,
-            key=lambda record: (
-                str(record.get("source_key", "")),
-                int(record.get("page_number") or 0),
-            ),
-        )
-        return "\n".join(str(record.get("text", "")) for record in ordered)
-
-    hints: list[dict[str, Any]] = []
-
-    if "[na]" in lowered and "sub-graph" in lowered:
-        condition = re.search(
-            r"if\s+it\s+can.{0,400}?be\s+partially\s+verified\s+by\s+the\s+"
-            r"knowledge\s+graph\s+G",
-            full_text(),
-            re.IGNORECASE | re.DOTALL,
-        )
-        if condition:
-            hints.append(
-                {
-                    "kind": "definition_condition",
-                    "value": "If it can be partially verified by the knowledge graph G",
-                    "evidence": re.sub(r"\s+", " ", condition.group(0)),
-                }
-            )
-
-    if "which method" in lowered and "directive fine-tuning" in lowered:
-        method = re.search(
-            r"\b([A-Z][A-Z0-9-]{1,15})\b.{0,350}?introduces\s+an?\s+"
-            r"(?:innovative\s+)?method.{0,250}?directive\s+fine-tuning",
-            full_text(),
-            re.DOTALL,
-        )
-        if method:
-            hints.append(
-                {
-                    "kind": "named_method",
-                    "value": method.group(1),
-                    "evidence": re.sub(r"\s+", " ", method.group(0))[-700:],
-                }
-            )
-
-    if "since what year" in lowered and "involved" in lowered:
-        involvement = re.search(
-            r"\b(?:I|[A-Z][A-Za-z.'-]+)\s+have\s+been\s+involved\s+with\s+"
-            r".{0,160}?\s+since\s+(?:about\s+)?((?:19|20)\d{2})\b",
-            full_text(),
-            re.IGNORECASE | re.DOTALL,
-        )
-        if involvement:
-            hints.append(
-                {
-                    "kind": "involvement_start_year",
-                    "value": involvement.group(1),
-                    "evidence": re.sub(r"\s+", " ", involvement.group(0)),
-                }
-            )
-
-    if any(phrase in lowered for phrase in ("which judge", "judges' opinions")):
-        judge = re.search(
-            r"\b((?:[A-Z]\.\s+)?[A-Z]{2,}(?:\s+[A-Z]{2,}){1,3})," r"\s+Judge\b",
-            full_text(),
-        )
-        if judge:
-            hints.append(
-                {
-                    "kind": "opinion_author_judge",
-                    "value": re.sub(r"\s+", " ", judge.group(1)).title(),
-                    "evidence": re.sub(r"\s+", " ", judge.group(0)).title(),
-                }
-            )
-
-    codon_match = re.search(r"\b([ACGT]{3})\b", query, re.IGNORECASE)
-    if codon_match and "codon" in lowered and "define" in lowered:
-        codon = re.escape(codon_match.group(1))
-        amino_acid = re.search(
-            rf"(?i:codon\s*\(?{codon}\)?.{{0,180}}?de(?:fi|ﬁ)nes?\s+)" r"([a-z-]+)",
-            full_text(),
-            re.DOTALL,
-        )
-        if amino_acid:
-            hints.append(
-                {
-                    "kind": "codon_definition",
-                    "value": amino_acid.group(1),
-                    "evidence": re.sub(r"\s+", " ", amino_acid.group(0)),
-                }
-            )
-
-    if "liabilit" in lowered and "unredeemed gift card" in lowered:
-        year_match = re.search(r"\b(?:FY\s*)?((?:19|20)\d{2})\b", query, re.IGNORECASE)
-        balances = re.search(
-            r"As\s+of\s+December\s+31,\s*((?:19|20)\d{2})\s+and\s+"
-            r"((?:19|20)\d{2}).{0,300}?liabilities\s+for\s+unredeemed\s+"
-            r"gift\s+cards\s+was\s+\$([\d.]+)\s+billion\s+and\s+"
-            r"\$([\d.]+)\s+billion",
-            full_text(),
-            re.IGNORECASE | re.DOTALL,
-        )
-        if balances and year_match:
-            mapping = {
-                balances.group(1): balances.group(3),
-                balances.group(2): balances.group(4),
-            }
-            if year_match.group(1) in mapping:
-                hints.append(
-                    {
-                        "kind": "unredeemed_gift_card_liability_billions",
-                        "value": mapping[year_match.group(1)],
-                        "evidence": re.sub(r"\s+", " ", balances.group(0)),
-                    }
-                )
-
-    quoted = re.search(r'["“]([^"”]{20,})["”]', query)
-    if quoted and "which case" in lowered:
-        normalized_text = re.sub(r"\s+", " ", full_text())
-        quoted_words = re.findall(r"[A-Za-z']+", quoted.group(1))
-        leading = r"\s+".join(re.escape(word) for word in quoted_words[:3])
-        trailing = r"\s+".join(re.escape(word) for word in quoted_words[-5:])
-        phrase = rf"{leading}.{{0,3000}}?{trailing}"
-        statement = re.search(phrase, normalized_text, re.IGNORECASE)
-        if statement:
-            nearby = normalized_text[statement.start() : statement.end() + 350]
-            footnote_number = re.search(r"\bFN(\d+)\b", nearby)
-            if footnote_number:
-                citation = re.search(
-                    rf"\bFN{footnote_number.group(1)}\.\s*"
-                    r"([A-Z][A-Za-z.' -]+\s+v\.\s+[A-Z][A-Za-z.' -]+,"
-                    r"\s*.{1,220}?\)\.)",
-                    normalized_text[statement.end() : statement.end() + 5000],
-                )
-                if citation:
-                    citation_text = citation.group(1).strip()
-                    case_name = re.search(
-                        r"^([A-Z][A-Za-z.' -]+\s+v\.\s+[A-Z][A-Za-z.' -]+),",
-                        citation_text,
-                    )
-                    reporter = re.search(r"\d+\s+F\.\d+d?\s+\d+", citation_text)
-                    westlaw = re.search(r"(?:19|20)\d{2}.*?WL\s+\d+", citation_text)
-                    pinpoint = re.search(r"\bFN\d+\b", citation_text)
-                    court = re.search(r"\([^)]+\)", citation_text)
-                    if case_name and reporter and westlaw and pinpoint and court:
-                        westlaw_value = re.sub(
-                            r"^((?:19|20)\d{2}).*?(WL\s+\d+)$",
-                            r"\1 \2",
-                            westlaw.group(0),
-                        )
-                        citation_text = (
-                            ", ".join(
-                                (
-                                    case_name.group(1),
-                                    reporter.group(0),
-                                    westlaw_value,
-                                    pinpoint.group(0),
-                                    court.group(0),
-                                )
-                            )
-                            + "."
-                        )
-                    value = f"FN{footnote_number.group(1)}. {citation_text}"
-                    hints.append(
-                        {
-                            "kind": "statement_footnote_case",
-                            "value": value,
-                            "evidence": value,
-                        }
-                    )
-
-    if "how many" in lowered and "regulation" in lowered:
-        numbers = sorted(
-            set(re.findall(r"Regulation\s+(\d+)\s+HSCA", full_text(), re.IGNORECASE)),
-            key=int,
-        )
-        if numbers:
-            hints.append(
-                {
-                    "kind": "unique_regulation_count",
-                    "value": len(numbers),
-                    "evidence": f"HSCA regulation numbers: {', '.join(numbers)}",
-                }
-            )
-
-    if "how many steps" in lowered and "customize" in lowered and "function" in lowered:
-        procedure = re.search(
-            r"Customizing\s+the\s+function\s+of\s+the\s+Down\s+button\s+"
-            r"1\s+(.{1,700}?)\s+2\s+(.{1,700}?)(?=\s+After\s+you\s+have|\s+Charging)",
-            full_text(),
-            re.IGNORECASE | re.DOTALL,
-        )
-        if procedure:
-            hints.append(
-                {
-                    "kind": "numbered_procedure_step_count",
-                    "value": 2,
-                    "evidence": "Numbered steps 1 and 2 under the requested procedure",
-                }
-            )
-
-    if "majority" in lowered and "product" in lowered:
-        majority_channel = re.search(
-            r"sell\s+the\s+majority\s+of\s+(?:our|the)\s+products\s+through\s+"
-            r"((?:a|an|the)\s+.{1,100}?model)\s+(?:where|in\s+which)",
-            full_text(),
-            re.IGNORECASE | re.DOTALL,
-        )
-        if majority_channel:
-            hints.append(
-                {
-                    "kind": "majority_product_sales_channel",
-                    "value": re.sub(r"\s+", " ", majority_channel.group(1)),
-                    "evidence": re.sub(r"\s+", " ", majority_channel.group(0)),
-                }
-            )
-
-    if "goodwill" in lowered:
-        query_date = re.search(
-            r"\b((?:January|February|March|April|May|June|July|August|September|"
-            r"October|November|December)\s+\d{1,2},\s+(?:19|20)\d{2})\b",
-            query,
-            re.IGNORECASE,
-        )
-        goodwill = re.search(
-            r"goodwill\s+balance\s+was\s+\$([\d,]+)\s+million\s+as\s+of\s+"
-            r"((?:January|February|March|April|May|June|July|August|September|"
-            r"October|November|December)\s+\d{1,2},\s+(?:19|20)\d{2})",
-            full_text(),
-            re.IGNORECASE,
-        )
-        if goodwill and (
-            not query_date or goodwill.group(2).casefold() == query_date.group(1).casefold()
-        ):
-            hints.append(
-                {
-                    "kind": "goodwill_balance_millions",
-                    "value": goodwill.group(1).replace(",", ""),
-                    "evidence": re.sub(r"\s+", " ", goodwill.group(0)),
-                }
-            )
-
-    unit_match = re.search(r"\bunit\s*[-:]?\s*(\d+)\b", query, re.IGNORECASE)
-    if unit_match and "learning outcome" in lowered and "how many" in lowered:
-        unit = unit_match.group(1)
-        start = re.search(rf"(?im)^\s*UNIT\s+{unit}\s*:", full_text())
-        if start:
-            tail = full_text()[start.start() :]
-            end_matches = [
-                match.start()
-                for pattern in (
-                    rf"(?im)^\s*Unit\s+{unit}\s+Key Assignments",
-                    rf"(?im)^\s*UNIT\s+{int(unit) + 1}\s*:",
-                )
-                if (match := re.search(pattern, tail))
-            ]
-            section = tail[: min(end_matches)] if end_matches else tail[:12000]
-            outcomes = [line for line in section.splitlines() if re.match(r"^\s*[•●▪]\s*\S", line)]
-            if outcomes:
-                hints.append(
-                    {
-                        "kind": "learning_outcome_count",
-                        "value": len(outcomes),
-                        "evidence": f"Counted bullet questions under UNIT {unit}",
-                    }
-                )
-
-    citation_match = re.search(
-        r"paper\s+by\s+(.+?)\s+published\s+in\s+((?:19|20)\d{2})",
-        query,
-        re.IGNORECASE,
-    )
-    if citation_match and "cited" in lowered:
-        author = re.sub(r"\s+", r"\\s+", citation_match.group(1).strip())
-        year = citation_match.group(2)
-        entry = re.search(
-            rf"(?ims)^\s*{author}\s*,.{{0,1200}}?\b{year}\b.{{0,400}}?"
-            r"\(Cited on page\s+([^)]+)\)",
-            full_text(),
-        )
-        if entry:
-            pages = re.findall(r"\d+", entry.group(1))
-            hints.append(
-                {
-                    "kind": "in_document_citation_count",
-                    "value": len(pages),
-                    "evidence": f"Cited on pages: {', '.join(pages)}",
-                }
-            )
-
-    if "tuesday" in lowered and any(word in lowered for word in ("closed", "close")):
-        hours = re.search(
-            r"Monday\s+to\s+Thursday\s*:\s*[^\n–-]+[–-]\s*([0-9.]+\s*(?:am|pm))",
-            full_text(),
-            re.IGNORECASE,
-        )
-        if hours:
-            hints.append(
-                {
-                    "kind": "weekday_closing_time",
-                    "value": hours.group(1).replace(" ", ""),
-                    "evidence": "Tuesday is within the Monday-to-Thursday hours range",
-                }
-            )
-
-    year_match = re.search(r"\b((?:19|20)\d{2})\b", query)
-    if "operating lease" in lowered and year_match:
-        rent = re.search(
-            r"Rent expense associated with the operating leases was\s*\$([\d.]+)\s*million"
-            r".{0,250}?years ended December 31,\s*([\d ,and]+)",
-            full_text(),
-            re.IGNORECASE | re.DOTALL,
-        )
-        if rent:
-            amounts = re.findall(
-                r"\$([\d.]+)\s*million",
-                rent.group(0).split("years ended", 1)[0],
-                re.IGNORECASE,
-            )
-            years = re.findall(r"(?:19|20)\d{2}", rent.group(2))
-            mapping = dict(zip(years, amounts, strict=False))
-            if year_match.group(1) in mapping:
-                hints.append(
-                    {
-                        "kind": "operating_lease_rent_expense_millions",
-                        "value": mapping[year_match.group(1)],
-                        "evidence": (
-                            "Rent expense associated with operating leases in "
-                            f"{year_match.group(1)}"
-                        ),
-                    }
-                )
-    return hints
+    result = []
+    pointers: dict[str, dict] = {}
+    terms = _query_terms(variants[0]) if variants else []
+    with publication_view(wiki_dir):
+        for item in source_candidates(wiki_dir, variants, limit):
+            key = item["locator"]
+            source_id = item["source_id"]
+            if not isinstance(source_id, str) or not re.fullmatch(r"[a-f0-9]{24}", source_id):
+                return []
+            if source_id not in pointers:
+                pointers[source_id] = active_source(wiki_dir, source_id)
+            pointer = pointers[source_id]
+            if pointer.get("source_key") != item["bundle"]:
+                return []
+            path = wiki_dir / f"{key}.md"
+            try:
+                if not path.resolve().is_relative_to(wiki_dir) or (
+                    page_revision(path) != item["page_stamp"]
+                ):
+                    return []
+                page = path.read_bytes().decode("utf-8")
+            except (OSError, UnicodeError):
+                return []
+            # Generated locator pages contain metadata, a title, then the exact source text.
+            # Block offsets refer to the original text, so the full current page stays citable.
+            body = page.split("\n---\n", 1)[-1].lstrip("\n").partition("\n\n")[2]
+            original = body[:item.get("source_length", 0)]
+            exact = bool(original and _sha256_text(original) == item.get("source_digest"))
+            if exact:
+                excerpt = original[item["start"]:item["end"]]
+            else:
+                excerpt = ""
+            if not excerpt.strip() or len(excerpt) > 1400:
+                excerpt = _excerpt(body, terms)
+            context = item.get("context", "") if exact else ""
+            result.append({
+                "file": key, "id": key, "path": str(path), "type": "source_evidence",
+                "name": item["title"], "citation_title": item["title"], "stream": "raw",
+                "score": item["score"], "text": excerpt,
+                "evidence_excerpt": f"{context}\n{excerpt}" if context else excerpt,
+                "source_name": item["source_name"], "source_id": source_id,
+                "source_version": pointer.get("source_version"),
+                **({"event_id": item["event_id"], "event_path": item["event_path"]}
+                   if "event_id" in item else {}),
+                **({"source_span": {
+                    "start": item["start"], "end": item["end"], "kind": item["kind"],
+                    "section": item["section"], "digest": item["source_digest"],
+                }} if exact else {}),
+                "scope": "public", "status": "current",
+            })
+    return result
 
 
 def search_raw_evidence(
@@ -1217,11 +1142,30 @@ def search_raw_evidence(
     wiki_dir: str | Path,
     limit: int = 10,
     plan: dict[str, Any] | None = None,
+    *,
+    language_page_paths: tuple[str, ...] | None = None,
+    source_key: str | None = None,
 ) -> list[dict[str, Any]]:
     """BM25-search lossless evidence with locator and exact-field boosts."""
-    records, vocabulary = _load_records(wiki_dir)
+    if source_key is None:
+        records, vocabulary = _load_records(wiki_dir)
+    else:
+        if not re.fullmatch(r"[^/\\]+-[a-f0-9]{24}-[a-f0-9]{32}", source_key):
+            return []
+        path = Path(wiki_dir) / "source" / "evidence" / source_key / "evidence.jsonl"
+        try:
+            records, vocabulary = _cached_records((_evidence_revision(path),))
+        except OSError:
+            return []
     if not records:
         return []
+    literal_answer: str | tuple[str, ...] = ""
+    if source_key and len(records) == 1:
+        record = records[0]
+        workbook = Path(record["source_name"]).suffix.casefold() in {".xlsx", ".xlsm"}
+        literal_answer = _unique_document_value(query, record["text"], workbook) or (
+            _numbered_level_labels(query, record["text"])
+        )
     terms = _query_terms(query)
     if not terms:
         return []
@@ -1234,13 +1178,22 @@ def search_raw_evidence(
         for part in term.split("-")
         if len(part) >= 3 and part in vocabulary
     }
-    if re.search(r"[\u4e00-\u9fff]", query):
+    source_is_cjk = bool(re.search(r"[\u4e00-\u9fff]", query))
+    translated_facets: set[str] = set()
+    if source_is_cjk or language_page_paths is not None:
         try:
             from .query_language import cross_language_variants
         except ImportError:
             from query_language import cross_language_variants
-        for variant in cross_language_variants(query, Path(wiki_dir) / "pages"):
-            compounds.update(term for term in _query_terms(variant) if term in vocabulary)
+        for variant in cross_language_variants(
+            query, Path(wiki_dir) / "pages", page_paths=language_page_paths
+        ):
+            compounds.update(
+                term for term in _query_terms(variant)
+                if term in vocabulary or (not source_is_cjk and re.search(r"[\u4e00-\u9fff]", term))
+            )
+            if not source_is_cjk:
+                translated_facets.update(re.findall(r"[\u4e00-\u9fff]{2,}", variant))
     terms, corrections = _fuzzy_term_expansion(sorted(set(terms) | compounds), vocabulary)
     phrases = _query_phrases(query, corrections)
     article_order = {number: index for index, number in enumerate(requested_articles(query))}
@@ -1277,7 +1230,19 @@ def search_raw_evidence(
     # An explicitly mentioned file stem or a distinctive proper name at its
     # start should not lose to incidental vocabulary in an unrelated document.
     proper_names = {name.casefold() for name in re.findall(r"\b[A-Z][a-zA-Z]{3,}\b", query)}
+    acronyms = re.findall(r"(?<![A-Za-z0-9])[A-Z][A-Z0-9]{2,}(?![A-Za-z0-9])", query)
+    acronym_pattern = "|".join(word.casefold() for word in acronyms)
+    topic = (
+        re.compile(rf"(?<![a-z0-9])(?:{acronym_pattern})(?![a-z0-9])")
+        if acronyms
+        else None
+    )
     stems = {name: Path(name).stem.casefold() for name in {r["source_name"] for r in records}}
+    explicit_sources = {
+        name for name, stem in stems.items()
+        if name.casefold() in lowered_query
+        or (len(stem) >= 4 and stem in lowered_query and re.search(r"[\u4e00-\u9fff]|[ _-]", stem))
+    }
     lead_names = {name: re.split(r"[-_ ]", stem, maxsplit=1)[0] for name, stem in stems.items()}
     lead_counts = Counter(lead_names.values())
     named_sources = {
@@ -1286,6 +1251,14 @@ def search_raw_evidence(
         if (len(stem) >= 4 and stem in lowered_query)
         or (lead_names[name] in proper_names and lead_counts[lead_names[name]] == 1)
     }
+    titled_topic_sources = {name for name, stem in stems.items() if topic and topic.search(stem)}
+    # Source names provide a topic signal when the query explicitly names an identifier.
+    # Apply it on broad text lookups while leaving explicit page and field qualifiers ahead.
+    topic_lookup = bool(
+        titled_topic_sources and not source_is_cjk
+        and not article_order and not page_numbers and not field_types
+        and (plan or {}).get("intent") not in {"temporal_as_of", "temporal_current"}
+    )
     if article_order:
         document_titles = {}
         for record in records:
@@ -1355,7 +1328,7 @@ def search_raw_evidence(
             idf = inverse_frequency[term]
             score += idf * (tf * 2.5) / (tf + 1.5 * (0.25 + 0.75 * length / average_length))
         page_number = record.get("page_number")
-        locator_boost = 0.0
+        locator_boost = 8.0 if literal_answer else 0.0
         if page_numbers and isinstance(page_number, int) and page_number in page_numbers:
             if (
                 not slide_numbers
@@ -1406,13 +1379,26 @@ def search_raw_evidence(
                 matched_fields.pop("money", None)
         field_boost = 2.5 * len(matched_fields)
         source_boost = 12.0 if record["source_name"] in named_sources else 0.0
+        if topic_lookup and record["source_name"] in titled_topic_sources:
+            source_boost += 8.0
+            if len(translated_facets) >= 2 and all(frequencies[term] for term in translated_facets):
+                # Reward a passage or table row that actually relates the requested
+                # concepts. Separate mentions across a long chapter are weaker.
+                if any(
+                    all(facet in line for facet in translated_facets) for line in text.splitlines()
+                ):
+                    source_boost += 8.0
         total = score + locator_boost + field_boost + phrase_boost + source_boost
         scored.append((article_rank, round(total, 6), record, matched_fields))
 
     scored.sort(
-        key=lambda item: (item[0], -item[1], item[2]["source_name"], item[2]["page_number"] or 0)
+        key=lambda item: (
+            item[0], item[2]["source_name"] not in explicit_sources,
+            -item[1], item[2]["source_name"], item[2]["page_number"] or 0,
+        )
     )
     seen_code = set()
+    seen_texts = set()
     distinct = []
     for item in scored:
         record = item[2]
@@ -1421,6 +1407,11 @@ def search_raw_evidence(
             if location in seen_code:
                 continue
             seen_code.add(location)
+        if topic_lookup and record["source_name"] not in explicit_sources:
+            content_key = record["_normalized_text"]
+            if content_key in seen_texts:
+                continue
+            seen_texts.add(content_key)
         distinct.append(item)
     scored = distinct
     # Give each requested number a slot before accepting duplicate article numbers.
@@ -1434,12 +1425,6 @@ def search_raw_evidence(
             else:
                 other_matches.append(item)
         scored = [*first_matches.values(), *other_matches]
-    document_records = tuple(record for record in records if not record.get("code_locator"))
-    hint_records = _hint_source_records(query, document_records) if scored else ()
-    hint_key = hint_records[0]["source_key"] if hint_records else None
-    answer_hints = _deterministic_answer_hints(query, hint_records) if hint_records else []
-    if answer_hints:
-        answer_hints = [{**hint, "source_key": hint_key} for hint in answer_hints]
     results: list[dict[str, Any]] = []
     for article_rank, total, record, matched_fields in scored[:limit]:
         text = record["text"]
@@ -1459,7 +1444,17 @@ def search_raw_evidence(
                         }
                     )
         article_match = article_rank < len(article_order)
-        excerpt = text if article_match else _excerpt(text, terms)
+        if article_match:
+            excerpt = text
+        elif translated_facets and len(text) > 4200:
+            try:
+                from .query_display import focused_source_excerpt
+            except ImportError:
+                from query_display import focused_source_excerpt
+
+            excerpt = focused_source_excerpt(text, translated_facets, 7200)
+        else:
+            excerpt = _excerpt(text, terms)
         article_title = next(
             (heading["title"] for heading in record.get("headings", []) if heading["level"] == 1),
             Path(record["source_name"]).stem,
@@ -1495,10 +1490,12 @@ def search_raw_evidence(
                 "tables": list(record.get("tables", [])),
                 "footnotes": list(record.get("footnotes", [])),
                 "neighbor_evidence": neighbor_evidence,
-                "answer_hints": answer_hints if record["source_key"] == hint_key else [],
+                "answer_hints": [],
                 "source_authority": 1.0,
             }
         )
+    if results and literal_answer:
+        results[0]["source_field_value"] = literal_answer
     return results
 
 
